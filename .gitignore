@@ -1,7 +1,29 @@
+# Rust / Cargo build outputs
 target/
 src-tauri/target/
+
+# Compiled installers & release bundles
 dist/
 dist-release/
+*.exe
+*.msi
+*.sha256
+
+# Personal backup / exported data (do not commit)
+enhancer-twitch-backup-*.json
+*-backup-*.json
+state.json
+state.json.tmp
+
+# Logs & temporary files
 *.log
+*.tmp
+*.bak
+*.old
+
+# OS & editor files
 .DS_Store
 Thumbs.db
+desktop.ini
+.vscode/
+.idea/
