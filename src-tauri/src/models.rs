@@ -150,10 +150,14 @@ pub struct AppSettings {
     pub auto_play_catch_up_vods: bool,
     #[serde(default = "default_true")]
     pub destroy_viewer_when_idle: bool,
-    #[serde(default)]
+    #[serde(default = "default_github_repo")]
     pub github_repo: String,
     #[serde(default)]
     pub beta_channel: bool,
+}
+
+pub fn default_github_repo() -> String {
+    "DEADALWAYS-4545/Twitch-stream-trigger-PC".to_string()
 }
 
 pub fn default_redirect_uri() -> String {
@@ -180,7 +184,7 @@ impl Default for AppSettings {
             auto_start_queue: true,
             auto_play_catch_up_vods: false,
             destroy_viewer_when_idle: true,
-            github_repo: String::new(),
+            github_repo: default_github_repo(),
             beta_channel: false,
         }
     }

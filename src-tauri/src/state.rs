@@ -10,7 +10,7 @@ use crate::twitch::{
     poll_device_token, refresh_tokens, request_device_code, validate_and_fetch_account,
     validate_token_full, DevicePollResult, RedirectOutcome,
 };
-use crate::updater::check_github_release;
+use crate::updater::{check_github_release, download_and_launch_update, DEFAULT_GITHUB_REPO};
 use reqwest::Client;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -857,7 +857,12 @@ impl AppManager {
     pub async fn check_updates(&self, app: &AppHandle) {
         let (repo, beta) = {
             let st = self.inner.lock().await;
-            (st.settings.github_repo.clone(), st.settings.beta_channel)
+            let r = if st.settings.github_repo.trim().is_empty() {
+                DEFAULT_GITHUB_REPO.to_string()
+            } else {
+                st.settings.github_repo.clone()
+            };
+            (r, st.settings.beta_channel)
         };
         match check_github_release(&repo, APP_VERSION, beta).await {
             Ok(info) => {
@@ -880,6 +885,42 @@ impl AppManager {
             }
         }
         self.emit_state(app).await;
+    }
+
+    pub async fn apply_update(&self, app: &AppHandle) {
+        let info = {
+            let mut st = self.inner.lock().await;
+            let Some(u) = st.update_info.clone() else {
+                st.status_msg = "No update ready. Click Check first.".into();
+                drop(st);
+                self.emit_state(app).await;
+                return;
+            };
+            st.status_msg = format!("Downloading & verifying v{}…", u.version);
+            u
+        };
+        self.emit_state(app).await;
+
+        match download_and_launch_update(
+            &info.download_url,
+            &info.asset_name,
+            info.expected_sha256.as_deref(),
+            APP_VERSION,
+        )
+        .await
+        {
+            Ok(()) => {
+                Self::destroy_login_window(app);
+                Self::destroy_viewer_window(app);
+                app.exit(0);
+            }
+            Err(e) => {
+                let mut st = self.inner.lock().await;
+                st.status_msg = e;
+                drop(st);
+                self.emit_state(app).await;
+            }
+        }
     }
 
     pub async fn disconnect_twitch(&self, app: &AppHandle) {

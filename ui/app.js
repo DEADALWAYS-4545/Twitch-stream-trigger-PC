@@ -11,11 +11,13 @@
   let channelInputDraft = "";
   let clientIdDraft = "";
   let redirectUriDraft = "http://localhost:17563/callback";
-  let githubRepoDraft = "";
+  let githubRepoDraft = "DEADALWAYS-4545/Twitch-stream-trigger-PC";
 
   // Button loading/delay state
   let checkingLive = false;
   let importingFollows = false;
+  let checkingUpdates = false;
+  let applyingUpdate = false;
 
   // Notification center state (right corner)
   let notifications = []; // { id, msg, time }
@@ -515,17 +517,33 @@
         <summary>Updates & Data</summary>
         <div class="col mt12">
           <div class="row">
-            <input id="settings-repo" class="grow" type="text" placeholder="GitHub repo (owner/repo)" value="${esc(githubRepoDraft)}" />
+            <input id="settings-repo" class="grow" type="text" placeholder="owner/repo" value="${esc(githubRepoDraft)}" />
             <label class="check muted">
               <input type="checkbox" id="opt-beta" ${s.settings.betaChannel ? "checked" : ""} />
               Beta
             </label>
-            <button class="btn secondary sm" data-action="check-updates">Check</button>
+            ${checkingUpdates
+              ? `<button class="btn secondary sm loading" disabled><span class="spinner"></span> Checking…</button>`
+              : `<button class="btn secondary sm" data-action="check-updates">Check Updates</button>`}
+          </div>
+          <div class="row">
+            <span class="muted">Direct installer:</span>
+            <button class="btn ghost sm" data-action="open-url" data-url="https://github.com/DEADALWAYS-4545/Twitch-stream-trigger-PC/releases/latest/download/TwitchStreamQueuePC-Setup.exe">
+              Download Setup from GitHub
+            </button>
           </div>
           ${s.updateInfo ? `
-            <div class="row">
-              <span class="badge green">v${esc(s.updateInfo.version)} available</span>
-              <button class="btn sm" data-action="open-url" data-url="${esc(s.updateInfo.downloadUrl)}">Download</button>
+            <div class="list-item">
+              <div class="row">
+                <span class="badge green">v${esc(s.updateInfo.version)} available</span>
+                <span class="muted">${s.updateInfo.expectedSha256 ? "SHA-256 verified" : ""}</span>
+              </div>
+              <div class="row nowrap">
+                ${applyingUpdate
+                  ? `<button class="btn sm loading" disabled><span class="spinner"></span> Updating…</button>`
+                  : `<button class="btn sm" data-action="apply-update">Update & Restart</button>`}
+                <button class="btn secondary sm" data-action="open-url" data-url="${esc(s.updateInfo.downloadUrl)}">Download</button>
+              </div>
             </div>
           ` : ""}
           <div class="row mt8">
@@ -774,8 +792,21 @@
     } else if (action === "open-saved") safeInvoke("open_saved_stream", { id: btn.dataset.id });
     else if (action === "remove-saved") safeInvoke("remove_saved_stream", { id: btn.dataset.id });
     else if (action === "check-updates") {
+      if (checkingUpdates) return;
+      checkingUpdates = true;
+      preserveAndRender();
       saveSettingsPatch({ githubRepo: githubRepoDraft });
-      setTimeout(() => safeInvoke("check_for_updates"), 50);
+      await new Promise((r) => setTimeout(r, 300));
+      await safeInvoke("check_for_updates");
+      checkingUpdates = false;
+      preserveAndRender();
+    } else if (action === "apply-update") {
+      if (applyingUpdate) return;
+      applyingUpdate = true;
+      preserveAndRender();
+      await safeInvoke("apply_update");
+      applyingUpdate = false;
+      preserveAndRender();
     } else if (action === "disconnect") safeInvoke("disconnect_twitch");
     else if (action === "clear-all") safeInvoke("clear_all_data");
   });

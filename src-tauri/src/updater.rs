@@ -1,6 +1,37 @@
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
 use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::Command;
+
+pub const DEFAULT_GITHUB_REPO: &str = "DEADALWAYS-4545/Twitch-stream-trigger-PC";
+
+fn update_log_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("TEMP"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("TwitchStreamQueuePC").join("update.log")
+}
+
+pub fn log_update(stage: &str, message: &str) {
+    let path = update_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "[{ts}] [{stage}] {message}");
+    }
+}
+
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer {
@@ -83,7 +114,6 @@ pub fn parse_expected_sha256(body: &str) -> Option<String> {
     None
 }
 
-#[cfg(test)]
 pub fn compute_sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -91,7 +121,6 @@ pub fn compute_sha256_hex(bytes: &[u8]) -> String {
     digest.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-#[cfg(test)]
 pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> bool {
     expected_hex.len() == 64
         && expected_hex.chars().all(|c| c.is_ascii_hexdigit())
@@ -196,6 +225,142 @@ pub async fn check_github_release(
     }
 
     Ok(best.map(|(_, info)| info))
+}
+
+pub async fn download_and_launch_update(
+    download_url: &str,
+    asset_name: &str,
+    expected_sha256: Option<&str>,
+    current_version: &str,
+) -> Result<(), String> {
+    if !download_url.starts_with("https://") {
+        return Err("Refusing non-HTTPS update URL.".into());
+    }
+    log_update("DOWNLOAD", &format!("Downloading {download_url}"));
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(download_url)
+        .header("User-Agent", format!("TwitchStreamQueuePC/{current_version}"))
+        .send()
+        .await
+        .map_err(|e| {
+            log_update("DOWNLOAD", &format!("Failed: {e}"));
+            format!("Download failed: {e}")
+        })?;
+
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        log_update("DOWNLOAD", &format!("HTTP {code}"));
+        return Err(format!("Download failed (HTTP {code})."));
+    }
+
+    let bytes = resp.bytes().await.map_err(|e| format!("Read error: {e}"))?;
+    log_update("VERIFY", &format!("Downloaded {} bytes", bytes.len()));
+
+    if let Some(expected) = expected_sha256 {
+        if !verify_sha256(&bytes, expected) {
+            log_update("VERIFY", "SHA-256 mismatch — aborting update");
+            return Err("SHA-256 checksum mismatch! Update cancelled for safety.".into());
+        }
+        log_update("VERIFY", "SHA-256 verified OK");
+    } else {
+        log_update("VERIFY", "No SHA-256 digest present in release notes");
+    }
+
+    let update_dir = std::env::temp_dir().join("TwitchStreamQueuePC_Update");
+    fs::create_dir_all(&update_dir).map_err(|e| format!("Temp dir error: {e}"))?;
+
+    let safe_name: String = asset_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let file_name = if safe_name.to_ascii_lowercase().ends_with(".exe") {
+        safe_name
+    } else {
+        "TwitchStreamQueuePC-Setup.exe".to_string()
+    };
+    let installer_path = update_dir.join(&file_name);
+    fs::write(&installer_path, &bytes).map_err(|e| format!("Write installer error: {e}"))?;
+
+    let current_exe = std::env::current_exe().map_err(|e| format!("Cannot locate current exe: {e}"))?;
+    let current_pid = std::process::id();
+    let lower_name = file_name.to_ascii_lowercase();
+    let is_setup = lower_name.contains("setup") || lower_name.contains("installer");
+    let log_path = update_log_path();
+
+    let script_path = update_dir.join("apply_update.ps1");
+    let script = format!(
+        r#"$ErrorActionPreference = 'Stop'
+$log = {log}
+$pidToWait = {pid}
+$installer = {installer}
+$currentExe = {current_exe}
+$isSetup = ${is_setup}
+
+function Log([string]$m) {{
+    Add-Content -Path $log -Value "[$((Get-Date).ToUniversalTime().ToString('o'))] [APPLY] $m"
+}}
+
+try {{
+    Log "Waiting for PID $pidToWait to exit..."
+    $proc = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue
+    if ($proc) {{
+        $null = $proc.WaitForExit(20000)
+    }}
+    Start-Sleep -Milliseconds 500
+
+    if ($isSetup) {{
+        $argsList = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CLOSEAPPLICATIONS /APPUPDATE=1'
+        $needsUac = $currentExe.ToLower().Contains('\program files\') -or $currentExe.ToLower().Contains('\program files (x86)\')
+        if ($needsUac) {{
+            Log "Running setup with UAC elevation..."
+            Start-Process -FilePath $installer -ArgumentList $argsList -Verb RunAs -Wait
+        }} else {{
+            Log "Running setup silently..."
+            Start-Process -FilePath $installer -ArgumentList $argsList -Wait
+        }}
+    }} else {{
+        Log "Replacing portable executable..."
+        $old = "$currentExe.old"
+        if (Test-Path $old) {{ Remove-Item $old -Force -ErrorAction SilentlyContinue }}
+        Move-Item -Path $currentExe -Destination $old -Force
+        Move-Item -Path $installer -Destination $currentExe -Force
+        Start-Process -FilePath $currentExe
+    }}
+    Log "Update applied successfully."
+}} catch {{
+    Log "Update failed: $($_.Exception.Message)"
+    Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+    [System.Windows.Forms.MessageBox]::Show(
+        "Update failed:`n$($_.Exception.Message)`n`nSee log: $log",
+        "Twitch Stream Queue PC Update"
+    ) | Out-Null
+}}
+"#,
+        log = ps_single_quote(&log_path.to_string_lossy()),
+        pid = current_pid,
+        installer = ps_single_quote(&installer_path.to_string_lossy()),
+        current_exe = ps_single_quote(&current_exe.to_string_lossy()),
+        is_setup = if is_setup { "true" } else { "false" },
+    );
+    fs::write(&script_path, script).map_err(|e| format!("Failed to write update helper: {e}"))?;
+
+    log_update("APPLY", "Spawning detached apply_update.ps1 and exiting");
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            &script_path.to_string_lossy(),
+        ])
+        .spawn()
+        .map_err(|e| format!("Failed to launch updater helper: {e}"))?;
+
+    Ok(())
 }
 
 #[cfg(test)]

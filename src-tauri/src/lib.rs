@@ -342,6 +342,12 @@ async fn check_for_updates(app: AppHandle, mgr: State<'_, AppManager>) -> Result
 }
 
 #[tauri::command]
+async fn apply_update(app: AppHandle, mgr: State<'_, AppManager>) -> Result<(), String> {
+    mgr.apply_update(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
 async fn disconnect_twitch(app: AppHandle, mgr: State<'_, AppManager>) -> Result<(), String> {
     mgr.disconnect_twitch(&app).await;
     Ok(())
@@ -391,6 +397,7 @@ pub fn run() {
             remove_saved_stream,
             open_saved_stream,
             check_for_updates,
+            apply_update,
             disconnect_twitch,
             clear_all_data
         ])

@@ -1,5 +1,6 @@
 target/
 src-tauri/target/
+dist/
 dist-release/
 *.log
 .DS_Store

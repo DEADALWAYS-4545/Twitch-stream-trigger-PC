@@ -58,33 +58,36 @@ jobs:
           "prerelease=$($channel -eq 'beta')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "make_latest=$($channel -eq 'stable')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-      - name: Install tauri-cli
-        run: cargo install tauri-cli --version "^2" --locked
-
       - name: Run Rust unit tests
+        env:
+          CARGO_TARGET_DIR: src-tauri/target
         run: cargo test
 
-      - name: Build Tauri Windows bundle
-        working-directory: src-tauri
-        run: cargo tauri build
+      - name: Build release executable
+        env:
+          CARGO_TARGET_DIR: src-tauri/target
+        run: cargo build --release
 
-      - name: Hash installer and prepare release notes
+      - name: Install Inno Setup 6
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
-          $exe = Get-ChildItem "target/release/bundle/nsis/*.exe" | Select-Object -First 1
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+
+      - name: Build Windows Installer & SHA256
+        shell: pwsh
+        run: |
           $ver = "${{ steps.meta.outputs.version }}"
-          Copy-Item $exe.FullName "dist-release/TwitchStreamQueuePC-Setup-$ver.exe"
-          Copy-Item $exe.FullName "dist-release/TwitchStreamQueuePC-Setup.exe"
-          $hash = (Get-FileHash "dist-release/TwitchStreamQueuePC-Setup-$ver.exe" -Algorithm SHA256).Hash.ToLower()
-          "$hash  TwitchStreamQueuePC-Setup-$ver.exe" | Out-File "dist-release/TwitchStreamQueuePC-Setup-$ver.exe.sha256" -Encoding ascii
+          .\scripts\build-installer.ps1 -Version $ver -SkipBuild
+          $hash = (Get-Content "dist/TwitchStreamQueuePC-Setup-$ver.exe.sha256" -Raw).Split(' ')[0].Trim()
           @"
           ### Twitch Stream Queue PC v$ver (${{ steps.meta.outputs.channel }})
 
           SHA256: $hash
 
-          Download ``TwitchStreamQueuePC-Setup-$ver.exe`` or check **Settings -> App Updates** inside the app.
-          "@ | Out-File "dist-release/release_notes.md" -Encoding utf8
+          Download ``TwitchStreamQueuePC-Setup-$ver.exe`` or use **Settings -> Updates & Data -> Check Updates -> Update & Restart** inside the app.
+          "@ | Out-File "dist/release_notes.md" -Encoding utf8
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -93,8 +96,8 @@ jobs:
           name: "v${{ steps.meta.outputs.version }}"
           prerelease: ${{ steps.meta.outputs.prerelease }}
           make_latest: ${{ steps.meta.outputs.make_latest }}
-          body_path: dist-release/release_notes.md
+          body_path: dist/release_notes.md
           files: |
-            dist-release/TwitchStreamQueuePC-Setup-*.exe
-            dist-release/TwitchStreamQueuePC-Setup-*.exe.sha256
-            dist-release/TwitchStreamQueuePC-Setup.exe
+            dist/TwitchStreamQueuePC-Setup-*.exe
+            dist/TwitchStreamQueuePC-Setup-*.exe.sha256
+            dist/TwitchStreamQueuePC-Setup.exe

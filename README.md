@@ -1,26 +1,28 @@
 # Twitch Stream Queue PC (Pure Rust + WebView2)
 
-A lightweight **100% Rust + WebView2 (Tauri 2)** desktop app with **zero Node.js, npm, React, TypeScript, or bundler required**. It monitors your Twitch channels, auto-plays live streams in a dedicated viewer window, supports **VOD Catch-Up & Saved Streams**, and **completely destroys the Twitch WebView2 process when idle (0 MB viewer RAM)**.
+A lightweight **100% Rust + WebView2 (Tauri 2)** desktop app with **zero Node.js, npm, React, TypeScript, or bundler required**. It monitors your Twitch channels, embeds both Twitch login and the stream player inside the main window, supports **VOD Catch-Up & Saved Streams**, and **completely destroys the player WebView2 when idle (0 MB viewer RAM)**.
 
-## Architecture
+## Download Installer
 
-- **Pure-Rust backend (`src-tauri/src/`)**:
-  - `models.rs` — Data types and snapshot structures
-  - `store.rs` — Atomic JSON persistence at `%APPDATA%\com.twitchstreamqueue.pc\state.json`
-  - `twitch.rs` — Official Twitch OAuth 2.0 Device Code Grant (`RFC 8628`), token refresh, and Helix API client
-  - `state.rs` — `AppManager` state machine, 1-second session timer loop, live polling loop, VOD catch-up queue, and viewer WebView2 lifecycle (`destroy()` when idle)
-  - `updater.rs` — GitHub Releases API updater (Stable & Beta channels, SemVer, SHA-256 verification)
-  - `lib.rs` — Tauri builder & IPC command handlers
-- **Zero-build WebView UI (`ui/`)**: Static `index.html`, `styles.css`, and `app.js` embedded directly into the Rust binary. No business logic, no API calls, no timers, and no `localStorage`.
+- **Latest Stable Installer:** https://github.com/DEADALWAYS-4545/Twitch-stream-trigger-PC/releases/latest/download/TwitchStreamQueuePC-Setup.exe
+- **All Releases (Stable & Beta):** https://github.com/DEADALWAYS-4545/Twitch-stream-trigger-PC/releases
 
-## Run & Build Commands
+## Auto-Update System
 
-Only the **Rust toolchain** (and Windows WebView2 runtime) is needed:
+- Built-in **GitHub Releases API updater** (`Settings -> Updates & Data`) pre-configured for `DEADALWAYS-4545/Twitch-stream-trigger-PC`.
+- Supports **Stable** and **Beta** channels with SemVer comparison and **SHA-256 verification** before applying.
+- **Update & Restart** downloads the installer, verifies its SHA-256 digest, runs Inno Setup silently (with UAC elevation if installed in `Program Files`), preserves all user data in `%APPDATA%\com.twitchstreamqueue.pc\`, and relaunches the app.
+- Update diagnostics are logged to `%LOCALAPPDATA%\TwitchStreamQueuePC\update.log`.
+
+## Release Pipeline
+
+- Push to **`main`** → GitHub Actions automatically builds and publishes a **Beta** pre-release (`vX.Y.(Z+1)-beta.<run>`).
+- Push tag **`vX.Y.Z`** → GitHub Actions automatically builds and publishes a **Stable** release as `latest`.
+
+## Run & Build Locally
 
 ```powershell
-cargo run               # Run the app directly from the project root
-cargo test              # Run unit tests
-cargo build --release   # Build the release binary
+cargo test                           # Run Rust unit tests
+cargo run                            # Run in dev mode
+.\scripts\build-installer.ps1        # Build release binary + Inno Setup 6 installer in dist\
 ```
-
-To produce a Windows installer (`.exe`), you can optionally install `tauri-cli` (`cargo install tauri-cli`) and run `cargo tauri build`.
