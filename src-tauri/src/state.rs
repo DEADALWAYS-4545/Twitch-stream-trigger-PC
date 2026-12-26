@@ -1,7 +1,8 @@
 use crate::models::{
     next_id, now_epoch_millis, now_epoch_secs, AppSettings, AppSnapshot, DeviceCodePrompt,
     HistoryEntry, LiveStatus, MonitoredChannel, PersistedData, QueueEntry, SavedStream,
-    StoredTokens, StreamKind, TwitchAccount, UpdateInfoDto, VodItem,
+    StoredTokens, StreamEvent, StreamEventType, StreamKind, TwitchAccount, UpdateInfoDto,
+    VodItem, TWENTY_FOUR_HOURS_MS,
 };
 use crate::store::{clear_persisted, load_persisted, save_persisted};
 use crate::twitch::{
@@ -30,6 +31,8 @@ pub struct InnerState {
     pub channels: Vec<MonitoredChannel>,
     pub saved_streams: Vec<SavedStream>,
     pub history: Vec<HistoryEntry>,
+    pub stream_events: Vec<StreamEvent>,
+    pub dismissed_source_ids: Vec<String>,
     pub vods: Vec<VodItem>,
     pub live_queue: Vec<QueueEntry>,
     pub vod_queue: Vec<QueueEntry>,
@@ -46,7 +49,13 @@ pub struct InnerState {
 }
 
 impl InnerState {
-    pub fn from_persisted(p: PersistedData) -> Self {
+    pub fn from_persisted(mut p: PersistedData) -> Self {
+        if p.settings.github_repo.trim().is_empty() {
+            p.settings.github_repo = DEFAULT_GITHUB_REPO.to_string();
+        }
+        let cutoff = now_epoch_millis().saturating_sub(TWENTY_FOUR_HOURS_MS);
+        p.stream_events.retain(|e| e.at >= cutoff);
+        let seen: HashSet<String> = p.dismissed_source_ids.iter().cloned().collect();
         Self {
             settings: p.settings,
             tokens: p.tokens,
@@ -54,9 +63,11 @@ impl InnerState {
             channels: p.channels,
             saved_streams: p.saved_streams,
             history: p.history,
+            stream_events: p.stream_events,
+            dismissed_source_ids: p.dismissed_source_ids,
             vods: Vec::new(),
             live_queue: Vec::new(),
-            vod_queue: Vec::new(),
+            vod_queue: p.vod_queue,
             active: None,
             elapsed_sec: 0,
             timer_running: false,
@@ -65,22 +76,32 @@ impl InnerState {
             device_poll_gen: 0,
             status_msg: String::new(),
             update_info: None,
-            seen_broadcast_ids: HashSet::new(),
+            seen_broadcast_ids: seen,
             last_poll_epoch_secs: 0,
         }
     }
 
     pub fn to_persisted(&self) -> PersistedData {
+        let cutoff = now_epoch_millis().saturating_sub(TWENTY_FOUR_HOURS_MS);
         PersistedData {
             settings: self.settings.clone(),
             tokens: self.tokens.clone(),
             channels: self.channels.clone(),
             saved_streams: self.saved_streams.clone(),
             history: self.history.iter().take(50).cloned().collect(),
+            vod_queue: self.vod_queue.clone(),
+            dismissed_source_ids: self.dismissed_source_ids.iter().take(500).cloned().collect(),
+            stream_events: self
+                .stream_events
+                .iter()
+                .filter(|e| e.at >= cutoff)
+                .cloned()
+                .collect(),
         }
     }
 
     pub fn snapshot(&self, viewer_open: bool, login_open: bool) -> AppSnapshot {
+        let cutoff = now_epoch_millis().saturating_sub(TWENTY_FOUR_HOURS_MS);
         AppSnapshot {
             app_version: APP_VERSION.to_string(),
             settings: self.settings.clone(),
@@ -88,6 +109,13 @@ impl InnerState {
             channels: self.channels.clone(),
             saved_streams: self.saved_streams.clone(),
             history: self.history.clone(),
+            stream_events: self
+                .stream_events
+                .iter()
+                .filter(|e| e.at >= cutoff)
+                .cloned()
+                .collect(),
+            dismissed_source_ids: self.dismissed_source_ids.clone(),
             vods: self.vods.clone(),
             live_queue: self.live_queue.clone(),
             vod_queue: self.vod_queue.clone(),
@@ -101,6 +129,54 @@ impl InnerState {
             status_msg: self.status_msg.clone(),
             update_info: self.update_info.clone(),
         }
+    }
+
+    pub fn dismiss_source(&mut self, source_id: &str) {
+        if source_id.is_empty() {
+            return;
+        }
+        self.dismissed_source_ids.retain(|id| id != source_id);
+        self.dismissed_source_ids.insert(0, source_id.to_string());
+        self.dismissed_source_ids.truncate(500);
+        self.seen_broadcast_ids.insert(source_id.to_string());
+    }
+
+    pub fn undismiss_source(&mut self, source_id: &str) {
+        self.dismissed_source_ids.retain(|id| id != source_id);
+    }
+
+    pub fn is_dismissed(&self, source_id: &str) -> bool {
+        self.dismissed_source_ids.iter().any(|id| id == source_id)
+    }
+
+    pub fn record_stream_event(
+        &mut self,
+        broadcaster_id: &str,
+        broadcaster_name: &str,
+        broadcaster_login: &str,
+        title: &str,
+        event_type: StreamEventType,
+        at_ms: u64,
+    ) {
+        self.stream_events.insert(
+            0,
+            StreamEvent {
+                id: next_id("ev"),
+                broadcaster_id: broadcaster_id.to_string(),
+                broadcaster_name: broadcaster_name.to_string(),
+                broadcaster_login: broadcaster_login.to_string(),
+                title: title.to_string(),
+                event_type,
+                at: at_ms,
+            },
+        );
+        self.prune_stream_events_24h(now_epoch_millis());
+    }
+
+    pub fn prune_stream_events_24h(&mut self, now_ms: u64) {
+        let cutoff = now_ms.saturating_sub(TWENTY_FOUR_HOURS_MS);
+        self.stream_events.retain(|e| e.at >= cutoff);
+        self.stream_events.truncate(500);
     }
 
     pub fn push_history(&mut self, entry: &QueueEntry, reason: &str) {
@@ -123,7 +199,13 @@ impl InnerState {
             return Some(self.live_queue.remove(0));
         }
         if self.settings.auto_play_catch_up_vods && !self.vod_queue.is_empty() {
-            return Some(self.vod_queue.remove(0));
+            if let Some(pos) = self
+                .vod_queue
+                .iter()
+                .position(|v| !self.is_dismissed(&v.source_id))
+            {
+                return Some(self.vod_queue.remove(pos));
+            }
         }
         None
     }
@@ -369,7 +451,21 @@ impl AppManager {
         self.emit_state(app).await;
     }
 
-    pub async fn launch_entry(&self, app: &AppHandle, entry: QueueEntry) {
+    pub fn bring_main_window_to_front(app: &AppHandle) {
+        if let Some(win) = app.get_window(MAIN_WINDOW_LABEL) {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    }
+
+    pub fn minimize_main_window(app: &AppHandle) {
+        if let Some(win) = app.get_window(MAIN_WINDOW_LABEL) {
+            let _ = win.minimize();
+        }
+    }
+
+    pub async fn launch_entry(&self, app: &AppHandle, entry: QueueEntry, manual: bool) {
         let url = entry.url.clone();
         let title = format!("{} — Twitch Stream Queue", entry.broadcaster_name);
         let name = entry.broadcaster_name.clone();
@@ -379,6 +475,9 @@ impl AppManager {
         };
         {
             let mut st = self.inner.lock().await;
+            if manual {
+                st.undismiss_source(&entry.source_id);
+            }
             st.live_queue.retain(|x| x.id != entry.id);
             st.vod_queue.retain(|x| x.id != entry.id);
             st.active = Some(entry);
@@ -386,10 +485,13 @@ impl AppManager {
             st.timer_running = true;
             st.status_msg = format!("Playing {name} ({kind_label}).");
         }
+        // Automatically restore app from taskbar when a stream starts
+        Self::bring_main_window_to_front(app);
         if let Err(e) = Self::open_viewer_window(app, &url, &title) {
             let mut st = self.inner.lock().await;
             st.status_msg = format!("Viewer launch error: {e}");
         }
+        self.persist().await;
         self.emit_state(app).await;
     }
 
@@ -398,19 +500,26 @@ impl AppManager {
             let mut st = self.inner.lock().await;
             st.timer_running = false;
             if let Some(active) = st.active.take() {
+                if reason == "USER_SKIPPED" || reason == "USER_STOPPED" {
+                    st.dismiss_source(&active.source_id);
+                }
                 st.push_history(&active, reason);
             }
             st.elapsed_sec = 0;
-            let next = st.pop_next_entry();
+            let next = if reason == "USER_STOPPED" {
+                None
+            } else {
+                st.pop_next_entry()
+            };
             let destroy = next.is_none() && st.settings.destroy_viewer_when_idle;
             if destroy {
-                st.status_msg = "Viewer WebView destroyed — 0 MB viewer RAM used.".into();
+                st.status_msg = "Player closed to save RAM.".into();
             }
             (next, destroy)
         };
         self.persist().await;
         if let Some(entry) = next_entry {
-            self.launch_entry(app, entry).await;
+            self.launch_entry(app, entry, false).await;
         } else {
             if should_destroy {
                 Self::destroy_viewer_window(app);
@@ -608,16 +717,47 @@ impl AppManager {
         let active_ended = match res {
             Ok(live_map) => {
                 let mut st = self.inner.lock().await;
+                let now_ms = now_epoch_millis();
+                let mut events_to_record: Vec<(String, String, String, String, StreamEventType)> = Vec::new();
                 for ch in &mut st.channels {
+                    let prev_status = ch.live_status;
+                    let prev_stream_id = ch.stream_id.clone();
                     if let Some(live) = live_map.get(&ch.broadcaster_id) {
+                        let newly_started = prev_status != LiveStatus::Live
+                            || prev_stream_id.as_deref() != Some(live.id.as_str());
+                        if newly_started {
+                            events_to_record.push((
+                                ch.broadcaster_id.clone(),
+                                ch.display_name.clone(),
+                                ch.login_name.clone(),
+                                if live.title.is_empty() {
+                                    "Live Stream".into()
+                                } else {
+                                    live.title.clone()
+                                },
+                                StreamEventType::Started,
+                            ));
+                        }
                         ch.live_status = LiveStatus::Live;
                         ch.stream_title = Some(live.title.clone());
                         ch.stream_id = Some(live.id.clone());
                     } else if ch.enabled {
+                        if prev_status == LiveStatus::Live {
+                            events_to_record.push((
+                                ch.broadcaster_id.clone(),
+                                ch.display_name.clone(),
+                                ch.login_name.clone(),
+                                ch.stream_title.clone().unwrap_or_else(|| "Stream Ended".into()),
+                                StreamEventType::Ended,
+                            ));
+                        }
                         ch.live_status = LiveStatus::Offline;
                         ch.stream_title = None;
                         ch.stream_id = None;
                     }
+                }
+                for (bid, bname, blogin, title, ev_type) in events_to_record {
+                    st.record_stream_event(&bid, &bname, &blogin, &title, ev_type, now_ms);
                 }
                 let mut prioritized: Vec<MonitoredChannel> =
                     st.channels.iter().filter(|c| c.enabled).cloned().collect();
@@ -628,6 +768,10 @@ impl AppManager {
                     let Some(live) = live_map.get(&ch.broadcaster_id) else {
                         continue;
                     };
+                    // Never auto-queue a stream the user previously skipped or stopped
+                    if st.is_dismissed(&live.id) {
+                        continue;
+                    }
                     if !st.seen_broadcast_ids.insert(live.id.clone()) {
                         continue;
                     }
@@ -690,7 +834,7 @@ impl AppManager {
             (next, destroy)
         };
         if let Some(entry) = next {
-            self.launch_entry(app, entry).await;
+            self.launch_entry(app, entry, false).await;
         } else if destroy {
             self.shut_down_viewer(app).await;
         }
@@ -1047,5 +1191,45 @@ mod tests {
         }
         assert_eq!(st.history.len(), 50);
         assert_eq!(st.history[0].reason, "R59");
+    }
+
+    #[test]
+    fn dismissed_sources_persist_and_skip_auto_play() {
+        let mut st = InnerState::from_persisted(PersistedData::default());
+        st.settings.auto_play_catch_up_vods = true;
+        st.vod_queue.push(sample_entry("v1", StreamKind::Vod));
+        st.vod_queue.push(sample_entry("v2", StreamKind::Vod));
+        st.dismiss_source("src-v1");
+        let persisted = st.to_persisted();
+        let mut restored = InnerState::from_persisted(persisted);
+        assert!(restored.is_dismissed("src-v1"));
+        assert!(restored.seen_broadcast_ids.contains("src-v1"));
+        assert_eq!(restored.pop_next_entry().unwrap().id, "v2");
+        restored.undismiss_source("src-v1");
+        assert!(!restored.is_dismissed("src-v1"));
+    }
+
+    #[test]
+    fn stream_events_prune_older_than_24_hours() {
+        let mut st = InnerState::from_persisted(PersistedData::default());
+        let now = now_epoch_millis();
+        st.record_stream_event(
+            "1",
+            "OldStreamer",
+            "old",
+            "Old Stream",
+            StreamEventType::Started,
+            now.saturating_sub(TWENTY_FOUR_HOURS_MS + 60_000),
+        );
+        st.record_stream_event(
+            "2",
+            "FreshStreamer",
+            "fresh",
+            "Fresh Stream",
+            StreamEventType::Started,
+            now.saturating_sub(3_600_000),
+        );
+        assert_eq!(st.stream_events.len(), 1);
+        assert_eq!(st.stream_events[0].broadcaster_name, "FreshStreamer");
     }
 }

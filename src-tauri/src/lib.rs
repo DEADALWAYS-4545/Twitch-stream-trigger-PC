@@ -5,8 +5,10 @@ mod twitch;
 mod updater;
 
 use models::{next_id, AppSettings, AppSnapshot, QueueEntry, StreamKind};
-use state::AppManager;
-use tauri::{AppHandle, State};
+use state::{AppManager, MAIN_WINDOW_LABEL};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, State, WindowEvent};
 
 #[tauri::command]
 async fn get_snapshot(app: AppHandle, mgr: State<'_, AppManager>) -> Result<AppSnapshot, String> {
@@ -116,18 +118,46 @@ async fn skip_session(app: AppHandle, mgr: State<'_, AppManager>) -> Result<(), 
 
 #[tauri::command]
 async fn stop_session(app: AppHandle, mgr: State<'_, AppManager>) -> Result<(), String> {
-    let should_destroy = {
+    mgr.complete_session(&app, "USER_STOPPED").await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn minimize_to_background(app: AppHandle) -> Result<(), String> {
+    AppManager::minimize_main_window(&app);
+    Ok(())
+}
+
+#[tauri::command]
+async fn skip_vod_item(
+    app: AppHandle,
+    mgr: State<'_, AppManager>,
+    id: String,
+) -> Result<(), String> {
+    {
         let mut st = mgr.inner.lock().await;
-        st.timer_running = false;
-        st.active = None;
-        st.elapsed_sec = 0;
-        st.settings.destroy_viewer_when_idle
-    };
-    if should_destroy {
-        mgr.shut_down_viewer(&app).await;
-    } else {
-        mgr.emit_state(&app).await;
+        if let Some(pos) = st.vod_queue.iter().position(|x| x.id == id) {
+            let removed = st.vod_queue.remove(pos);
+            st.dismiss_source(&removed.source_id);
+            st.push_history(&removed, "USER_SKIPPED");
+            st.status_msg = format!("Skipped VOD '{}'.", removed.title);
+        }
     }
+    mgr.persist().await;
+    mgr.emit_state(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn clear_dismissed(app: AppHandle, mgr: State<'_, AppManager>) -> Result<(), String> {
+    {
+        let mut st = mgr.inner.lock().await;
+        st.dismissed_source_ids.clear();
+        st.seen_broadcast_ids.clear();
+        st.status_msg = "Cleared skipped/stopped stream list.".into();
+    }
+    mgr.persist().await;
+    mgr.emit_state(&app).await;
     Ok(())
 }
 
@@ -144,7 +174,7 @@ async fn start_queue(app: AppHandle, mgr: State<'_, AppManager>) -> Result<(), S
         }
     };
     if let Some(entry) = next {
-        mgr.launch_entry(&app, entry).await;
+        mgr.launch_entry(&app, entry, true).await;
     }
     Ok(())
 }
@@ -171,7 +201,7 @@ async fn launch_queue_item(
         }
     };
     if let Some(e) = entry {
-        mgr.launch_entry(&app, e).await;
+        mgr.launch_entry(&app, e, true).await;
     }
     Ok(())
 }
@@ -264,8 +294,9 @@ async fn queue_vod(
             duration_minutes: duration,
             source_id: v.id,
         });
-        st.status_msg = "Added VOD to catch-up queue.".into();
+        st.status_msg = "Added VOD to watch list.".into();
     }
+    mgr.persist().await;
     mgr.emit_state(&app).await;
     Ok(())
 }
@@ -330,7 +361,7 @@ async fn open_saved_stream(
         })
     };
     if let Some(e) = entry {
-        mgr.launch_entry(&app, e).await;
+        mgr.launch_entry(&app, e, true).await;
     }
     Ok(())
 }
@@ -362,13 +393,76 @@ async fn clear_all_data(app: AppHandle, mgr: State<'_, AppManager>) -> Result<()
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let manager = AppManager::new();
+    let close_flag_mgr = manager.clone();
     let bg_manager = manager.clone();
+    let tray_manager = manager.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(manager)
+        .on_window_event(move |window, event| {
+            if window.label() == MAIN_WINDOW_LABEL {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    let should_hide = close_flag_mgr
+                        .inner
+                        .try_lock()
+                        .map(|st| st.settings.close_to_tray)
+                        .unwrap_or(true);
+                    if should_hide {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
+        })
         .setup(move |app| {
-            bg_manager.spawn_background_loop(app.handle().clone());
+            let handle = app.handle().clone();
+
+            let open_item = MenuItem::with_id(app, "open", "Open", true, None::<&str>)?;
+            let check_item = MenuItem::with_id(app, "check_live", "Check Live Now", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open_item, &check_item, &quit_item])?;
+
+            let mut tray = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("Twitch Stream Queue PC")
+                .show_menu_on_left_click(false)
+                .on_menu_event({
+                    let mgr = tray_manager.clone();
+                    move |app, ev| match ev.id().as_ref() {
+                        "open" => AppManager::bring_main_window_to_front(app),
+                        "check_live" => {
+                            let mgr_c = mgr.clone();
+                            let app_c = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                mgr_c.refresh_live_statuses(&app_c).await;
+                            });
+                        }
+                        "quit" => {
+                            AppManager::destroy_login_window(app);
+                            AppManager::destroy_viewer_window(app);
+                            app.exit(0);
+                        }
+                        _ => {}
+                    }
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        AppManager::bring_main_window_to_front(tray.app_handle());
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            let _ = tray.build(app)?;
+
+            bg_manager.spawn_background_loop(handle);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -384,6 +478,9 @@ pub fn run() {
             toggle_timer,
             skip_session,
             stop_session,
+            minimize_to_background,
+            skip_vod_item,
+            clear_dismissed,
             start_queue,
             launch_queue_item,
             remove_queue_item,

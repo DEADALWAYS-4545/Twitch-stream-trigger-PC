@@ -122,6 +122,26 @@ pub struct QueueEntry {
     pub source_id: String,
 }
 
+pub const TWENTY_FOUR_HOURS_MS: u64 = 24 * 60 * 60 * 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamEventType {
+    Started,
+    Ended,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamEvent {
+    pub id: String,
+    pub broadcaster_id: String,
+    pub broadcaster_name: String,
+    pub broadcaster_login: String,
+    pub title: String,
+    pub event_type: StreamEventType,
+    pub at: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryEntry {
@@ -150,6 +170,8 @@ pub struct AppSettings {
     pub auto_play_catch_up_vods: bool,
     #[serde(default = "default_true")]
     pub destroy_viewer_when_idle: bool,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
     #[serde(default = "default_github_repo")]
     pub github_repo: String,
     #[serde(default)]
@@ -184,6 +206,7 @@ impl Default for AppSettings {
             auto_start_queue: true,
             auto_play_catch_up_vods: false,
             destroy_viewer_when_idle: true,
+            close_to_tray: true,
             github_repo: default_github_repo(),
             beta_channel: false,
         }
@@ -220,6 +243,12 @@ pub struct PersistedData {
     pub saved_streams: Vec<SavedStream>,
     #[serde(default)]
     pub history: Vec<HistoryEntry>,
+    #[serde(default)]
+    pub vod_queue: Vec<QueueEntry>,
+    #[serde(default)]
+    pub dismissed_source_ids: Vec<String>,
+    #[serde(default)]
+    pub stream_events: Vec<StreamEvent>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -231,6 +260,8 @@ pub struct AppSnapshot {
     pub channels: Vec<MonitoredChannel>,
     pub saved_streams: Vec<SavedStream>,
     pub history: Vec<HistoryEntry>,
+    pub stream_events: Vec<StreamEvent>,
+    pub dismissed_source_ids: Vec<String>,
     pub vods: Vec<VodItem>,
     pub live_queue: Vec<QueueEntry>,
     pub vod_queue: Vec<QueueEntry>,
