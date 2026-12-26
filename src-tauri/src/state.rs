@@ -1021,6 +1021,7 @@ impl AppManager {
                     download_url: u.download_url,
                     expected_sha256: u.expected_sha256,
                     prerelease: u.prerelease,
+                    release_notes: u.release_notes,
                 });
             }
             Err(e) => {

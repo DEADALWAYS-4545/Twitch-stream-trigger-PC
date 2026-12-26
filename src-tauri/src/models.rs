@@ -228,6 +228,8 @@ pub struct UpdateInfoDto {
     pub download_url: String,
     pub expected_sha256: Option<String>,
     pub prerelease: bool,
+    #[serde(default)]
+    pub release_notes: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

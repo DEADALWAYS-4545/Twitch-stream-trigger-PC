@@ -209,7 +209,33 @@
     }
   }
 
+  function renderUpdateCard(u) {
+    if (!u) return "";
+    const channelLabel = u.prerelease ? "Beta" : "Stable";
+    const channelBadge = u.prerelease ? "warn" : "green";
+    const notes = (u.releaseNotes || "").trim() || "Bug fixes and improvements.";
+    return `
+      <div class="card col" style="border-color: rgba(145, 70, 255, 0.55);">
+        <div class="row between">
+          <div class="row">
+            <strong>Update available — v${esc(u.version)}</strong>
+            <span class="badge ${channelBadge}">${channelLabel}</span>
+            ${u.expectedSha256 ? `<span class="badge info">SHA-256 verified</span>` : ""}
+          </div>
+          <div class="row nowrap">
+            ${applyingUpdate
+              ? `<button class="btn sm loading" disabled><span class="spinner"></span> Installing…</button>`
+              : `<button class="btn sm" data-action="apply-update">Update & Restart</button>`}
+            <button class="btn secondary sm" data-action="open-url" data-url="${esc(u.downloadUrl)}">Download</button>
+          </div>
+        </div>
+        <div class="muted" style="white-space: pre-wrap; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; max-height: 150px; overflow-y: auto;">${esc(notes)}</div>
+      </div>
+    `;
+  }
+
   function renderHome(s) {
+    const updateBanner = renderUpdateCard(s.updateInfo);
     if (!s.account) {
       if (s.deviceCode) {
         return `
@@ -367,7 +393,7 @@
       </div>
     `;
 
-    return nowPlaying + upNext + vodWatchList;
+    return updateBanner + nowPlaying + upNext + vodWatchList;
   }
 
   function renderChannels(s) {
@@ -631,20 +657,7 @@
               Download Setup from GitHub
             </button>
           </div>
-          ${s.updateInfo ? `
-            <div class="list-item">
-              <div class="row">
-                <span class="badge green">v${esc(s.updateInfo.version)} available</span>
-                <span class="muted">${s.updateInfo.expectedSha256 ? "SHA-256 verified" : ""}</span>
-              </div>
-              <div class="row nowrap">
-                ${applyingUpdate
-                  ? `<button class="btn sm loading" disabled><span class="spinner"></span> Updating…</button>`
-                  : `<button class="btn sm" data-action="apply-update">Update & Restart</button>`}
-                <button class="btn secondary sm" data-action="open-url" data-url="${esc(s.updateInfo.downloadUrl)}">Download</button>
-              </div>
-            </div>
-          ` : ""}
+          ${renderUpdateCard(s.updateInfo)}
           <div class="row mt8">
             <button class="btn secondary sm" data-action="clear-dismissed">Clear Skipped (${(s.dismissedSourceIds || []).length})</button>
             <button class="btn secondary sm" data-action="disconnect">Sign out</button>

@@ -152,6 +152,22 @@ pub struct UpdateInfo {
     pub download_url: String,
     pub expected_sha256: Option<String>,
     pub prerelease: bool,
+    pub release_notes: String,
+}
+
+fn clean_release_notes(body: Option<&str>) -> String {
+    let Some(raw) = body else {
+        return String::new();
+    };
+    raw.lines()
+        .filter(|line| {
+            let l = line.trim().to_ascii_lowercase();
+            !l.starts_with("sha256:") && !l.starts_with("sha-256:")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
 }
 
 pub async fn check_github_release(
@@ -218,6 +234,7 @@ pub async fn check_github_release(
             download_url: asset.browser_download_url.clone(),
             expected_sha256: r.body.as_deref().and_then(parse_expected_sha256),
             prerelease: r.prerelease,
+            release_notes: clean_release_notes(r.body.as_deref()),
         };
         if best.as_ref().map(|(bv, _)| ver.is_newer_than(bv)).unwrap_or(true) {
             best = Some((ver, info));
