@@ -1,0 +1,841 @@
+(() => {
+  const { invoke } = window.__TAURI__.core;
+  const { listen } = window.__TAURI__.event;
+
+  let activeTab = "home";
+  let historyFilter = "all";
+  let snap = null;
+  let prevLoginOpen = false;
+  let prevViewerOpen = false;
+  let lastStatusMsg = "";
+  let channelInputDraft = "";
+  let clientIdDraft = "";
+  let redirectUriDraft = "http://localhost:17563/callback";
+  let githubRepoDraft = "";
+
+  // Button loading/delay state
+  let checkingLive = false;
+  let importingFollows = false;
+
+  // Notification center state (right corner)
+  let notifications = []; // { id, msg, time }
+  let activeToasts = [];  // { id, msg }
+  let notifOpen = false;
+  let unreadNotifs = 0;
+  let notifSeq = 1;
+
+  function esc(v) {
+    return String(v ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function fmtSec(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  }
+
+  function fmtTime(epochMs) {
+    try {
+      return new Date(epochMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    } catch {
+      return "";
+    }
+  }
+
+  function fmtDateTime(epochMs) {
+    try {
+      return new Date(epochMs).toLocaleString([], {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    } catch {
+      return "";
+    }
+  }
+
+  function classifyHistory(reason) {
+    const r = String(reason || "").toUpperCase();
+    if (r.includes("COMPLETED")) return { key: "completed", label: "Completed", badge: "green" };
+    if (r.includes("SKIP")) return { key: "skipped", label: "Skipped", badge: "warn" };
+    if (r.includes("ENDED")) return { key: "ended", label: "Stream Ended", badge: "info" };
+    return { key: "other", label: reason || "Other", badge: "" };
+  }
+
+  function pushNotification(msg) {
+    const clean = String(msg || "").trim();
+    if (!clean) return;
+    const id = notifSeq++;
+    notifications.unshift({ id, msg: clean, time: Date.now() });
+    if (notifications.length > 30) notifications.length = 30;
+    if (!notifOpen) unreadNotifs += 1;
+
+    activeToasts.push({ id, msg: clean });
+    if (activeToasts.length > 3) activeToasts.shift();
+    setTimeout(() => {
+      activeToasts = activeToasts.filter((t) => t.id !== id);
+      renderOverlaysOnly();
+    }, 4000);
+  }
+
+  function safeInvoke(cmd, args) {
+    return invoke(cmd, args).catch((e) => console.error(cmd, e));
+  }
+
+  function saveSettingsPatch(patch) {
+    if (!snap) return;
+    safeInvoke("update_settings", { settings: { ...snap.settings, ...patch } });
+  }
+
+  function syncEmbeddedWebviews() {
+    if (!snap) return;
+    const slot = document.getElementById("webview-slot");
+    const rect = slot ? slot.getBoundingClientRect() : null;
+    const hasSlot = !!rect && rect.width >= 10 && rect.height >= 10;
+
+    const showLogin = snap.loginOpen && activeTab === "login" && hasSlot;
+    const showViewer = snap.viewerOpen && activeTab === "player" && hasSlot;
+
+    safeInvoke("set_webview_bounds", {
+      label: "twitch-login",
+      x: showLogin ? rect.left : 0,
+      y: showLogin ? rect.top : 0,
+      width: showLogin ? rect.width : 0,
+      height: showLogin ? rect.height : 0,
+      visible: showLogin,
+    });
+    safeInvoke("set_webview_bounds", {
+      label: "twitch-viewer",
+      x: showViewer ? rect.left : 0,
+      y: showViewer ? rect.top : 0,
+      width: showViewer ? rect.width : 0,
+      height: showViewer ? rect.height : 0,
+      visible: showViewer,
+    });
+  }
+
+  window.addEventListener("resize", () => syncEmbeddedWebviews());
+
+  function renderOverlaysHtml() {
+    const centerHtml = !notifOpen ? "" : `
+      <div class="notif-center" id="notif-center">
+        <div class="notif-header">
+          <span>Notifications (${notifications.length})</span>
+          <div class="row nowrap" style="gap:4px;">
+            ${notifications.length > 0 ? `<button class="btn ghost sm" data-action="clear-notifs">Clear</button>` : ""}
+            <button class="btn ghost sm" data-action="toggle-notifs">✕</button>
+          </div>
+        </div>
+        <div class="notif-list">
+          ${notifications.length === 0
+            ? `<div class="empty">No notifications yet.</div>`
+            : notifications.map((n) => `
+                <div class="notif-item">
+                  <div>${esc(n.msg)}</div>
+                  <div class="notif-time">${fmtTime(n.time)}</div>
+                </div>
+              `).join("")}
+        </div>
+      </div>
+    `;
+
+    const toastsHtml = activeToasts.length === 0 ? "" : `
+      <div class="toast-stack" id="toast-stack">
+        ${activeToasts.map((t) => `
+          <div class="toast-pop" data-dismiss-toast="${t.id}">${esc(t.msg)}</div>
+        `).join("")}
+      </div>
+    `;
+
+    return centerHtml + toastsHtml;
+  }
+
+  function renderOverlaysOnly() {
+    const layer = document.getElementById("overlay-layer");
+    if (layer) layer.innerHTML = renderOverlaysHtml();
+  }
+
+  function preserveAndRender() {
+    const prevContent = document.getElementById("main-scroll");
+    const savedScrollTop = prevContent ? prevContent.scrollTop : 0;
+
+    const activeEl = document.activeElement;
+    const focusId = activeEl && activeEl.id ? activeEl.id : null;
+    const selStart = activeEl && typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null;
+    const selEnd = activeEl && typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null;
+
+    const openDetails = new Set(
+      Array.from(document.querySelectorAll("details[id][open]")).map((d) => d.id)
+    );
+
+    render();
+
+    openDetails.forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.open = true;
+    });
+
+    const nextContent = document.getElementById("main-scroll");
+    if (nextContent) nextContent.scrollTop = savedScrollTop;
+
+    if (focusId) {
+      const nextEl = document.getElementById(focusId);
+      if (nextEl) {
+        nextEl.focus();
+        if (selStart !== null && selEnd !== null && typeof nextEl.setSelectionRange === "function") {
+          try { nextEl.setSelectionRange(selStart, selEnd); } catch {}
+        }
+      }
+    }
+  }
+
+  function renderHome(s) {
+    if (!s.account) {
+      if (s.deviceCode) {
+        return `
+          <div class="card hero col">
+            <h2>Finish signing in</h2>
+            <p class="sub">Enter this code in your browser to connect Twitch:</p>
+            <div class="row mt8">
+              <span class="badge warn" style="font-size:16px;padding:6px 14px;">${esc(s.deviceCode.userCode)}</span>
+              <button class="btn" data-action="open-url" data-url="${esc(s.deviceCode.verificationUri)}">Open Twitch</button>
+              <button class="btn secondary" data-action="cancel-login">Cancel</button>
+            </div>
+          </div>
+        `;
+      }
+      return `
+        <div class="card hero col">
+          <h2>Sign in to Twitch</h2>
+          <p class="sub">Connect your account to watch live channels automatically.</p>
+          <div class="row mt8">
+            <input id="dash-client-id" class="grow" type="text" placeholder="Enter your Twitch Client ID" value="${esc(clientIdDraft)}" />
+            <button class="btn" data-action="start-redirect-login">Sign in</button>
+          </div>
+          <details id="setup-help" class="inline mt8">
+            <summary>First time? Setup help</summary>
+            <div class="col mt8">
+              <span class="muted">Add this Redirect URL in your Twitch Developer Console:</span>
+              <div class="row">
+                <code>${esc(s.settings.redirectUri)}</code>
+                <button class="btn secondary sm" data-action="copy-redirect">Copy</button>
+              </div>
+              <div class="row mt8">
+                <span class="muted">Trouble with redirect?</span>
+                <button class="btn ghost sm" data-action="start-login">Use device code instead</button>
+              </div>
+            </div>
+          </details>
+        </div>
+      `;
+    }
+
+    const totalQueued = s.liveQueue.length + s.vodQueue.length;
+    const targetSec = (s.active ? s.active.durationMinutes : s.settings.defaultDurationMinutes) * 60;
+    const pct = s.active ? Math.min(100, (s.elapsedSec / targetSec) * 100) : 0;
+
+    const nowPlaying = s.active
+      ? `
+        <div class="card hero col">
+          <div class="row between">
+            <div class="row">
+              <span class="badge live">${esc(s.active.kind)}</span>
+              <h2 style="margin:0;">${esc(s.active.broadcasterName)}</h2>
+            </div>
+            <span class="muted">${fmtSec(s.elapsedSec)} / ${fmtSec(targetSec)}</span>
+          </div>
+          <p class="sub">${esc(s.active.title)}</p>
+          <div class="progress"><div style="width:${pct}%"></div></div>
+          <div class="row mt8">
+            <button class="btn" data-tab="player">Open Player</button>
+            <button class="btn secondary" data-action="toggle-timer">${s.timerRunning ? "Pause" : "Resume"}</button>
+            <button class="btn secondary" data-action="skip-session">Next</button>
+            <button class="btn secondary" data-action="save-active">Save</button>
+            <button class="btn danger sm" data-action="stop-session">Stop</button>
+          </div>
+        </div>
+      `
+      : `
+        <div class="card hero">
+          <div class="row between">
+            <div class="col gap2">
+              <h2>${totalQueued > 0 ? "Ready to watch" : "Nothing playing"}</h2>
+              <p class="sub">
+                ${totalQueued > 0
+                  ? `${totalQueued} stream${totalQueued === 1 ? "" : "s"} waiting in your queue.`
+                  : s.monitoring
+                  ? "Watching for live channels. Player stays closed to save RAM."
+                  : "Turn on auto-watch or add channels to start."}
+              </p>
+            </div>
+            <div class="row">
+              ${totalQueued > 0 ? `<button class="btn" data-action="start-queue">Start Watching</button>` : ""}
+              ${s.channels.length === 0 ? `<button class="btn secondary" data-tab="channels">Add Channels</button>` : ""}
+            </div>
+          </div>
+          <div class="row between mt16" style="padding-top:14px;border-top:1px solid var(--border);">
+            <label class="check">
+              <input type="checkbox" id="toggle-monitoring" ${s.monitoring ? "checked" : ""} />
+              Auto-watch live channels
+            </label>
+            <span class="badge ${s.viewerOpen ? "green" : ""}">
+              ${s.viewerOpen ? "Player open" : "Player off (0 MB RAM)"}
+            </span>
+          </div>
+        </div>
+      `;
+
+    const combined = [
+      ...s.liveQueue.map((x) => ({ ...x, source: "live" })),
+      ...s.vodQueue.map((x) => ({ ...x, source: "vod" })),
+    ];
+
+    const checkBtnHtml = checkingLive
+      ? `<button class="btn secondary sm loading" disabled><span class="spinner"></span> Checking…</button>`
+      : `<button class="btn secondary sm" data-action="refresh-status">Check Live Now</button>`;
+
+    const upNext = `
+      <div class="card">
+        <div class="row between">
+          <h3>Up Next (${combined.length})</h3>
+          ${s.channels.length > 0 ? checkBtnHtml : ""}
+        </div>
+        ${combined.length === 0
+          ? `<div class="empty">Queue is empty. Live channels will appear here automatically.</div>`
+          : `<div class="list mt8">
+              ${combined.map((item) => `
+                <div class="list-item">
+                  <div class="col gap2">
+                    <div class="row">
+                      <span class="list-title">${esc(item.broadcasterName)}</span>
+                      <span class="badge ${item.kind === "Live" ? "live" : ""}">${esc(item.kind)}</span>
+                    </div>
+                    <span class="muted ellipsis">${esc(item.title)}</span>
+                  </div>
+                  <div class="row nowrap">
+                    <button class="btn sm" data-action="launch-item" data-source="${item.source}" data-id="${esc(item.id)}">Watch</button>
+                    <button class="btn ghost sm" data-action="remove-item" data-source="${item.source}" data-id="${esc(item.id)}">Remove</button>
+                  </div>
+                </div>
+              `).join("")}
+            </div>`}
+      </div>
+    `;
+
+    return nowPlaying + upNext;
+  }
+
+  function renderChannels(s) {
+    const channelRows = s.channels.length === 0
+      ? `<div class="empty">No channels yet. Add one above or click Import Follows.</div>`
+      : s.channels.map((ch) => `
+          <div class="list-item">
+            <div class="col gap2">
+              <div class="row">
+                <span class="list-title">${esc(ch.displayName)}</span>
+                <span class="badge ${ch.liveStatus === "Live" ? "live" : ""}">${esc(ch.liveStatus)}</span>
+              </div>
+              <span class="muted ellipsis" title="${esc(ch.streamTitle || `@${ch.loginName}`)}">${esc(ch.streamTitle || `@${ch.loginName}`)}</span>
+            </div>
+            <div class="row nowrap">
+              <button class="btn secondary sm" data-action="load-vods" data-id="${esc(ch.id)}">VODs</button>
+              ${ch.liveStatus === "Live" ? `<button class="btn secondary sm" data-action="save-channel" data-id="${esc(ch.id)}">Save</button>` : ""}
+              <button class="btn ghost sm" data-action="remove-channel" data-id="${esc(ch.id)}">Remove</button>
+            </div>
+          </div>
+        `).join("");
+
+    const vodsSection = s.vods.length === 0 ? "" : `
+      <div class="card">
+        <h3>Recent VODs</h3>
+        <div class="list">
+          ${s.vods.map((v) => `
+            <div class="list-item">
+              <div class="col gap2">
+                <span class="list-title ellipsis">${esc(v.title)}</span>
+                <span class="muted">${esc(v.broadcasterName)} · ${esc(v.duration)}</span>
+              </div>
+              <div class="row nowrap">
+                <button class="btn sm" data-action="queue-vod" data-id="${esc(v.id)}">+ Queue</button>
+                <button class="btn secondary sm" data-action="save-vod" data-id="${esc(v.id)}">Save</button>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      </div>
+    `;
+
+    const savedSection = s.savedStreams.length === 0 ? "" : `
+      <div class="card">
+        <h3>Saved (${s.savedStreams.length})</h3>
+        <div class="list">
+          ${s.savedStreams.map((b) => `
+            <div class="list-item">
+              <div class="col gap2">
+                <div class="row">
+                  <span class="list-title">${esc(b.broadcasterName)}</span>
+                  <span class="badge">${esc(b.kind)}</span>
+                </div>
+                <span class="muted ellipsis">${esc(b.title)}</span>
+              </div>
+              <div class="row nowrap">
+                <button class="btn sm" data-action="open-saved" data-id="${esc(b.id)}">Watch</button>
+                <button class="btn ghost sm" data-action="remove-saved" data-id="${esc(b.id)}">Remove</button>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      </div>
+    `;
+
+    const refreshBtn = checkingLive
+      ? `<button class="btn secondary loading" disabled><span class="spinner"></span> Checking…</button>`
+      : `<button class="btn secondary" data-action="refresh-status">Refresh</button>`;
+
+    const importBtn = importingFollows
+      ? `<button class="btn secondary loading" disabled><span class="spinner"></span> Importing…</button>`
+      : `<button class="btn secondary" data-action="import-followed">Import Follows</button>`;
+
+    return `
+      <div class="card">
+        <h3>Add a Channel</h3>
+        <div class="row">
+          <input id="channel-input" class="grow" type="text" placeholder="Channel name or twitch.tv/..." value="${esc(channelInputDraft)}" />
+          <button class="btn" data-action="add-channel">Add</button>
+          ${importBtn}
+          ${refreshBtn}
+        </div>
+      </div>
+      <div class="card">
+        <h3>Your Channels (${s.channels.length})</h3>
+        <div class="list">${channelRows}</div>
+      </div>
+      ${vodsSection}
+      ${savedSection}
+    `;
+  }
+
+  function renderHistory(s) {
+    const items = s.history.map((h) => ({ ...h, meta: classifyHistory(h.reason) }));
+    const counts = {
+      all: items.length,
+      completed: items.filter((x) => x.meta.key === "completed").length,
+      skipped: items.filter((x) => x.meta.key === "skipped").length,
+      ended: items.filter((x) => x.meta.key === "ended").length,
+      other: items.filter((x) => x.meta.key === "other").length,
+    };
+    const filtered = historyFilter === "all"
+      ? items
+      : items.filter((x) => x.meta.key === historyFilter);
+
+    const chips = [
+      { key: "all", label: `All (${counts.all})` },
+      { key: "completed", label: `Completed (${counts.completed})` },
+      { key: "skipped", label: `Skipped (${counts.skipped})` },
+      { key: "ended", label: `Stream Ended (${counts.ended})` },
+      { key: "other", label: `Other (${counts.other})` },
+    ].map((c) => `
+      <button class="chip ${historyFilter === c.key ? "active" : ""}" data-history-filter="${c.key}">${c.label}</button>
+    `).join("");
+
+    return `
+      <div class="card">
+        <div class="row between">
+          <h3>History</h3>
+          <span class="muted">${filtered.length} shown</span>
+        </div>
+        <div class="chips mt8">${chips}</div>
+        ${filtered.length === 0
+          ? `<div class="empty mt12">No history entries match this filter yet.</div>`
+          : `<div class="list mt12">
+              ${filtered.map((h) => `
+                <div class="list-item">
+                  <div class="col gap2">
+                    <div class="row">
+                      <span class="list-title">${esc(h.broadcasterName)}</span>
+                      <span class="badge">${esc(h.kind)}</span>
+                    </div>
+                    <span class="muted ellipsis">${esc(h.title)}</span>
+                  </div>
+                  <div class="row nowrap">
+                    <span class="badge ${h.meta.badge}">${esc(h.meta.label)}</span>
+                    <span class="muted">${fmtDateTime(h.at)}</span>
+                  </div>
+                </div>
+              `).join("")}
+            </div>`}
+      </div>
+    `;
+  }
+
+  function renderSettings(s) {
+    return `
+      <div class="card col">
+        <h3>Playback</h3>
+        <label class="check">
+          <input type="checkbox" id="opt-auto-start" ${s.settings.autoStartQueue ? "checked" : ""} />
+          Auto-play live streams when they come online
+        </label>
+        <label class="check">
+          <input type="checkbox" id="opt-auto-vod" ${s.settings.autoPlayCatchUpVods ? "checked" : ""} />
+          Play queued VODs when no channels are live
+        </label>
+        <label class="check">
+          <input type="checkbox" id="opt-destroy-idle" ${s.settings.destroyViewerWhenIdle ? "checked" : ""} />
+          Close player automatically when idle (saves RAM)
+        </label>
+        <div class="row mt8">
+          <span class="muted">Minutes per stream</span>
+          <input id="opt-duration" type="number" min="1" max="240" value="${esc(s.settings.defaultDurationMinutes)}" />
+          <span class="muted" style="margin-left:12px;">Check interval (sec)</span>
+          <input id="opt-poll" type="number" min="30" max="300" value="${esc(s.settings.pollingIntervalSeconds)}" />
+        </div>
+      </div>
+
+      <details id="adv-twitch">
+        <summary>Twitch Setup (Client ID & Redirect URL)</summary>
+        <div class="col mt12">
+          <input id="settings-client-id" type="text" placeholder="Twitch Public Client ID" value="${esc(clientIdDraft)}" />
+          <div class="row">
+            <input id="settings-redirect-uri" class="grow" type="text" placeholder="http://localhost:17563/callback" value="${esc(redirectUriDraft)}" />
+            <button class="btn secondary sm" data-action="copy-redirect">Copy</button>
+          </div>
+          <span class="muted">Add this exact Redirect URL in your Twitch Developer Console. Never enter a Client Secret.</span>
+        </div>
+      </details>
+
+      <details id="adv-updates">
+        <summary>Updates & Data</summary>
+        <div class="col mt12">
+          <div class="row">
+            <input id="settings-repo" class="grow" type="text" placeholder="GitHub repo (owner/repo)" value="${esc(githubRepoDraft)}" />
+            <label class="check muted">
+              <input type="checkbox" id="opt-beta" ${s.settings.betaChannel ? "checked" : ""} />
+              Beta
+            </label>
+            <button class="btn secondary sm" data-action="check-updates">Check</button>
+          </div>
+          ${s.updateInfo ? `
+            <div class="row">
+              <span class="badge green">v${esc(s.updateInfo.version)} available</span>
+              <button class="btn sm" data-action="open-url" data-url="${esc(s.updateInfo.downloadUrl)}">Download</button>
+            </div>
+          ` : ""}
+          <div class="row mt8">
+            <button class="btn secondary sm" data-action="disconnect">Sign out</button>
+            <button class="btn danger sm" data-action="clear-all">Reset All Data</button>
+          </div>
+        </div>
+      </details>
+    `;
+  }
+
+  function renderLoginView() {
+    return `
+      <div class="webview-panel">
+        <div class="webview-bar">
+          <strong>Sign in with Twitch</strong>
+          <button class="btn secondary sm" data-action="cancel-login">Cancel</button>
+        </div>
+        <div id="webview-slot" class="webview-slot"></div>
+      </div>
+    `;
+  }
+
+  function renderPlayerView(s) {
+    const targetSec = (s.active ? s.active.durationMinutes : s.settings.defaultDurationMinutes) * 60;
+    return `
+      <div class="webview-panel">
+        <div class="webview-bar">
+          <div class="row">
+            <strong>${esc(s.active ? s.active.broadcasterName : "Player")}</strong>
+            ${s.active ? `<span class="badge live">${esc(s.active.kind)}</span>` : ""}
+            ${s.active ? `<span class="muted">${fmtSec(s.elapsedSec)} / ${fmtSec(targetSec)}</span>` : ""}
+          </div>
+          <div class="row nowrap">
+            ${s.active ? `<button class="btn secondary sm" data-action="toggle-timer">${s.timerRunning ? "Pause" : "Resume"}</button>` : ""}
+            ${s.active ? `<button class="btn secondary sm" data-action="skip-session">Next</button>` : ""}
+            ${s.active ? `<button class="btn secondary sm" data-action="save-active">Save</button>` : ""}
+            <button class="btn danger sm" data-action="close-viewer">Close Player</button>
+          </div>
+        </div>
+        <div id="webview-slot" class="webview-slot"></div>
+      </div>
+    `;
+  }
+
+  function render() {
+    const root = document.getElementById("app");
+    if (!snap) return;
+
+    const isEmbeddedView = activeTab === "login" || activeTab === "player";
+    let mainHtml = "";
+    if (activeTab === "login") {
+      mainHtml = renderLoginView();
+    } else if (activeTab === "player") {
+      mainHtml = renderPlayerView(snap);
+    } else {
+      let body = "";
+      if (activeTab === "home") body = renderHome(snap);
+      else if (activeTab === "channels") body = renderChannels(snap);
+      else if (activeTab === "history") body = renderHistory(snap);
+      else body = renderSettings(snap);
+      mainHtml = `<main class="content" id="main-scroll">${body}</main>`;
+    }
+
+    const globalAuthHtml = snap.account
+      ? `
+        <span class="badge green">@${esc(snap.account.login)}</span>
+        <button class="btn ghost sm" data-action="disconnect">Sign out</button>
+      `
+      : snap.loginOpen || snap.deviceCode
+      ? `
+        <span class="badge warn">${snap.deviceCode ? esc(snap.deviceCode.userCode) : "Signing in…"}</span>
+        <button class="btn secondary sm" data-action="cancel-login">Cancel</button>
+      `
+      : `
+        <button class="btn sm" data-action="global-login">Sign in</button>
+      `;
+
+    const notifBellHtml = `
+      <button class="notif-btn" data-action="toggle-notifs" title="Notifications">
+        🔔
+        ${unreadNotifs > 0 ? `<span class="notif-dot">${unreadNotifs > 9 ? "9+" : unreadNotifs}</span>` : ""}
+      </button>
+    `;
+
+    root.innerHTML = `
+      <header class="topbar">
+        <div class="brand">
+          <span class="dot"></span>
+          Twitch Stream Queue
+        </div>
+        <nav class="tabs">
+          <button class="tab ${activeTab === "home" ? "active" : ""}" data-tab="home">Home</button>
+          ${snap.viewerOpen ? `<button class="tab ${activeTab === "player" ? "active" : ""}" data-tab="player">Player</button>` : ""}
+          ${snap.loginOpen ? `<button class="tab ${activeTab === "login" ? "active" : ""}" data-tab="login">Sign In</button>` : ""}
+          <button class="tab ${activeTab === "channels" ? "active" : ""}" data-tab="channels">Channels</button>
+          <button class="tab ${activeTab === "history" ? "active" : ""}" data-tab="history">History</button>
+          <button class="tab ${activeTab === "settings" ? "active" : ""}" data-tab="settings">Settings</button>
+        </nav>
+        <div class="global-auth">
+          ${globalAuthHtml}
+          ${notifBellHtml}
+        </div>
+      </header>
+      ${mainHtml}
+      <div id="overlay-layer">${renderOverlaysHtml()}</div>
+    `;
+
+    if (isEmbeddedView) {
+      requestAnimationFrame(syncEmbeddedWebviews);
+    } else {
+      syncEmbeddedWebviews();
+    }
+  }
+
+  document.addEventListener("click", async (ev) => {
+    const dismissEl = ev.target.closest("[data-dismiss-toast]");
+    if (dismissEl) {
+      const id = Number(dismissEl.dataset.dismissToast);
+      activeToasts = activeToasts.filter((t) => t.id !== id);
+      renderOverlaysOnly();
+      return;
+    }
+
+    const filterBtn = ev.target.closest("[data-history-filter]");
+    if (filterBtn) {
+      historyFilter = filterBtn.dataset.historyFilter;
+      preserveAndRender();
+      return;
+    }
+
+    const tabBtn = ev.target.closest("[data-tab]");
+    if (tabBtn) {
+      activeTab = tabBtn.dataset.tab;
+      notifOpen = false;
+      render();
+      return;
+    }
+
+    const btn = ev.target.closest("[data-action]");
+    if (!btn || !snap) return;
+    const action = btn.dataset.action;
+
+    if (action === "toggle-notifs") {
+      notifOpen = !notifOpen;
+      if (notifOpen) unreadNotifs = 0;
+      preserveAndRender();
+      return;
+    }
+    if (action === "clear-notifs") {
+      notifications = [];
+      unreadNotifs = 0;
+      renderOverlaysOnly();
+      return;
+    }
+    if (action === "close-viewer") safeInvoke("close_twitch_viewer");
+    else if (action === "global-login") {
+      if ((clientIdDraft || snap.settings.twitchClientId || "").trim()) {
+        saveSettingsPatch({ twitchClientId: clientIdDraft || snap.settings.twitchClientId, redirectUri: redirectUriDraft });
+        setTimeout(() => safeInvoke("start_redirect_login"), 50);
+      } else {
+        activeTab = "home";
+        render();
+        requestAnimationFrame(() => document.getElementById("dash-client-id")?.focus());
+      }
+    } else if (action === "start-redirect-login") {
+      saveSettingsPatch({ twitchClientId: clientIdDraft, redirectUri: redirectUriDraft });
+      setTimeout(() => safeInvoke("start_redirect_login"), 50);
+    } else if (action === "start-login") {
+      saveSettingsPatch({ twitchClientId: clientIdDraft });
+      setTimeout(() => safeInvoke("start_device_login"), 50);
+    } else if (action === "copy-redirect") {
+      navigator.clipboard?.writeText(snap.settings.redirectUri || redirectUriDraft).catch(() => {});
+      pushNotification("Redirect URL copied to clipboard.");
+      renderOverlaysOnly();
+    } else if (action === "cancel-login") safeInvoke("cancel_device_login");
+    else if (action === "open-url") safeInvoke("open_external_url", { url: btn.dataset.url });
+    else if (action === "toggle-timer") safeInvoke("toggle_timer");
+    else if (action === "skip-session") safeInvoke("skip_session");
+    else if (action === "stop-session") safeInvoke("stop_session");
+    else if (action === "start-queue") safeInvoke("start_queue");
+    else if (action === "save-active" && snap.active) {
+      safeInvoke("save_bookmark", {
+        kind: snap.active.kind,
+        broadcasterId: snap.active.broadcasterId,
+        broadcasterName: snap.active.broadcasterName,
+        broadcasterLogin: snap.active.broadcasterLogin,
+        title: snap.active.title,
+        url: snap.active.url,
+      });
+    } else if (action === "add-channel") {
+      const input = channelInputDraft;
+      channelInputDraft = "";
+      safeInvoke("add_channel", { input });
+    } else if (action === "import-followed") {
+      if (importingFollows) return;
+      importingFollows = true;
+      preserveAndRender();
+      await Promise.all([
+        safeInvoke("import_followed"),
+        new Promise((r) => setTimeout(r, 800)),
+      ]);
+      importingFollows = false;
+      preserveAndRender();
+    } else if (action === "refresh-status") {
+      // Animated delay before starting live check + keeps spinner visible cleanly
+      if (checkingLive) return;
+      checkingLive = true;
+      preserveAndRender();
+      await new Promise((r) => setTimeout(r, 900));
+      await safeInvoke("refresh_live_statuses");
+      await new Promise((r) => setTimeout(r, 400));
+      checkingLive = false;
+      preserveAndRender();
+    } else if (action === "remove-channel") safeInvoke("remove_channel", { id: btn.dataset.id });
+    else if (action === "load-vods") await invoke("load_channel_vods", { channelId: btn.dataset.id });
+    else if (action === "save-channel") {
+      const ch = snap.channels.find((c) => c.id === btn.dataset.id);
+      if (ch) {
+        safeInvoke("save_bookmark", {
+          kind: "Live",
+          broadcasterId: ch.broadcasterId,
+          broadcasterName: ch.displayName,
+          broadcasterLogin: ch.loginName,
+          title: ch.streamTitle || "Live Stream",
+          url: `https://www.twitch.tv/${ch.loginName}`,
+        });
+      }
+    } else if (action === "launch-item") {
+      safeInvoke("launch_queue_item", { id: btn.dataset.id, source: btn.dataset.source });
+    } else if (action === "remove-item") {
+      safeInvoke("remove_queue_item", { id: btn.dataset.id, source: btn.dataset.source });
+    } else if (action === "queue-vod") safeInvoke("queue_vod", { vodId: btn.dataset.id });
+    else if (action === "save-vod") {
+      const v = snap.vods.find((x) => x.id === btn.dataset.id);
+      if (v) {
+        safeInvoke("save_bookmark", {
+          kind: "VOD",
+          broadcasterId: v.broadcasterId,
+          broadcasterName: v.broadcasterName,
+          broadcasterLogin: v.broadcasterLogin,
+          title: v.title,
+          url: v.url,
+        });
+      }
+    } else if (action === "open-saved") safeInvoke("open_saved_stream", { id: btn.dataset.id });
+    else if (action === "remove-saved") safeInvoke("remove_saved_stream", { id: btn.dataset.id });
+    else if (action === "check-updates") {
+      saveSettingsPatch({ githubRepo: githubRepoDraft });
+      setTimeout(() => safeInvoke("check_for_updates"), 50);
+    } else if (action === "disconnect") safeInvoke("disconnect_twitch");
+    else if (action === "clear-all") safeInvoke("clear_all_data");
+  });
+
+  document.addEventListener("input", (ev) => {
+    const id = ev.target.id;
+    if (id === "channel-input") channelInputDraft = ev.target.value;
+    else if (id === "dash-client-id" || id === "settings-client-id") {
+      clientIdDraft = ev.target.value;
+      saveSettingsPatch({ twitchClientId: clientIdDraft });
+    } else if (id === "settings-redirect-uri") {
+      redirectUriDraft = ev.target.value;
+      saveSettingsPatch({ redirectUri: redirectUriDraft });
+    } else if (id === "settings-repo") {
+      githubRepoDraft = ev.target.value;
+      saveSettingsPatch({ githubRepo: githubRepoDraft });
+    }
+  });
+
+  document.addEventListener("change", (ev) => {
+    const id = ev.target.id;
+    if (id === "toggle-monitoring") safeInvoke("set_monitoring", { enabled: ev.target.checked });
+    else if (id === "opt-auto-start") saveSettingsPatch({ autoStartQueue: ev.target.checked });
+    else if (id === "opt-auto-vod") saveSettingsPatch({ autoPlayCatchUpVods: ev.target.checked });
+    else if (id === "opt-destroy-idle") saveSettingsPatch({ destroyViewerWhenIdle: ev.target.checked });
+    else if (id === "opt-beta") saveSettingsPatch({ betaChannel: ev.target.checked });
+    else if (id === "opt-duration") saveSettingsPatch({ defaultDurationMinutes: Number(ev.target.value) || 15 });
+    else if (id === "opt-poll") saveSettingsPatch({ pollingIntervalSeconds: Number(ev.target.value) || 60 });
+  });
+
+  function applySnapshot(next) {
+    const first = !snap;
+    snap = next;
+
+    if (next.statusMsg && next.statusMsg !== lastStatusMsg) {
+      lastStatusMsg = next.statusMsg;
+      if (!first) pushNotification(next.statusMsg);
+    }
+
+    if (next.loginOpen && !prevLoginOpen) activeTab = "login";
+    else if (!next.loginOpen && prevLoginOpen && activeTab === "login") activeTab = "home";
+
+    if (next.viewerOpen && !prevViewerOpen) activeTab = "player";
+    else if (!next.viewerOpen && prevViewerOpen && activeTab === "player") activeTab = "home";
+
+    prevLoginOpen = !!next.loginOpen;
+    prevViewerOpen = !!next.viewerOpen;
+
+    if (first || (document.activeElement?.id !== "dash-client-id" && document.activeElement?.id !== "settings-client-id")) {
+      clientIdDraft = next.settings.twitchClientId || "";
+    }
+    if (first || document.activeElement?.id !== "settings-redirect-uri") {
+      redirectUriDraft = next.settings.redirectUri || "http://localhost:17563/callback";
+    }
+    if (first || document.activeElement?.id !== "settings-repo") {
+      githubRepoDraft = next.settings.githubRepo || "";
+    }
+    preserveAndRender();
+  }
+
+  listen("state-updated", (event) => applySnapshot(event.payload));
+  invoke("get_snapshot").then(applySnapshot).catch((e) => console.error(e));
+})();

@@ -1,0 +1,1010 @@
+use crate::models::{
+    next_id, now_epoch_millis, now_epoch_secs, AppSettings, AppSnapshot, DeviceCodePrompt,
+    HistoryEntry, LiveStatus, MonitoredChannel, PersistedData, QueueEntry, SavedStream,
+    StoredTokens, StreamKind, TwitchAccount, UpdateInfoDto, VodItem,
+};
+use crate::store::{clear_persisted, load_persisted, save_persisted};
+use crate::twitch::{
+    build_implicit_auth_url, extract_login, fetch_followed_channels, fetch_live_streams_by_ids,
+    fetch_recent_vods, fetch_user_by_login, is_allowed_twitch_url, parse_oauth_redirect,
+    poll_device_token, refresh_tokens, request_device_code, validate_and_fetch_account,
+    validate_token_full, DevicePollResult, RedirectOutcome,
+};
+use crate::updater::check_github_release;
+use reqwest::Client;
+use std::collections::HashSet;
+use std::sync::Arc;
+use tauri::webview::WebviewBuilder;
+use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Rect, WebviewUrl};
+use tokio::sync::Mutex;
+
+pub const MAIN_WINDOW_LABEL: &str = "main";
+pub const VIEWER_WINDOW_LABEL: &str = "twitch-viewer";
+pub const LOGIN_WINDOW_LABEL: &str = "twitch-login";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub struct InnerState {
+    pub settings: AppSettings,
+    pub tokens: Option<StoredTokens>,
+    pub account: Option<TwitchAccount>,
+    pub channels: Vec<MonitoredChannel>,
+    pub saved_streams: Vec<SavedStream>,
+    pub history: Vec<HistoryEntry>,
+    pub vods: Vec<VodItem>,
+    pub live_queue: Vec<QueueEntry>,
+    pub vod_queue: Vec<QueueEntry>,
+    pub active: Option<QueueEntry>,
+    pub elapsed_sec: u32,
+    pub timer_running: bool,
+    pub monitoring: bool,
+    pub device_code: Option<DeviceCodePrompt>,
+    pub device_poll_gen: u64,
+    pub status_msg: String,
+    pub update_info: Option<UpdateInfoDto>,
+    pub seen_broadcast_ids: HashSet<String>,
+    pub last_poll_epoch_secs: u64,
+}
+
+impl InnerState {
+    pub fn from_persisted(p: PersistedData) -> Self {
+        Self {
+            settings: p.settings,
+            tokens: p.tokens,
+            account: None,
+            channels: p.channels,
+            saved_streams: p.saved_streams,
+            history: p.history,
+            vods: Vec::new(),
+            live_queue: Vec::new(),
+            vod_queue: Vec::new(),
+            active: None,
+            elapsed_sec: 0,
+            timer_running: false,
+            monitoring: false,
+            device_code: None,
+            device_poll_gen: 0,
+            status_msg: String::new(),
+            update_info: None,
+            seen_broadcast_ids: HashSet::new(),
+            last_poll_epoch_secs: 0,
+        }
+    }
+
+    pub fn to_persisted(&self) -> PersistedData {
+        PersistedData {
+            settings: self.settings.clone(),
+            tokens: self.tokens.clone(),
+            channels: self.channels.clone(),
+            saved_streams: self.saved_streams.clone(),
+            history: self.history.iter().take(50).cloned().collect(),
+        }
+    }
+
+    pub fn snapshot(&self, viewer_open: bool, login_open: bool) -> AppSnapshot {
+        AppSnapshot {
+            app_version: APP_VERSION.to_string(),
+            settings: self.settings.clone(),
+            account: self.account.clone(),
+            channels: self.channels.clone(),
+            saved_streams: self.saved_streams.clone(),
+            history: self.history.clone(),
+            vods: self.vods.clone(),
+            live_queue: self.live_queue.clone(),
+            vod_queue: self.vod_queue.clone(),
+            active: self.active.clone(),
+            elapsed_sec: self.elapsed_sec,
+            timer_running: self.timer_running,
+            viewer_open,
+            login_open,
+            monitoring: self.monitoring,
+            device_code: self.device_code.clone(),
+            status_msg: self.status_msg.clone(),
+            update_info: self.update_info.clone(),
+        }
+    }
+
+    pub fn push_history(&mut self, entry: &QueueEntry, reason: &str) {
+        self.history.insert(
+            0,
+            HistoryEntry {
+                id: next_id("hist"),
+                broadcaster_name: entry.broadcaster_name.clone(),
+                title: entry.title.clone(),
+                kind: entry.kind,
+                reason: reason.to_string(),
+                at: now_epoch_millis(),
+            },
+        );
+        self.history.truncate(50);
+    }
+
+    pub fn pop_next_entry(&mut self) -> Option<QueueEntry> {
+        if !self.live_queue.is_empty() {
+            return Some(self.live_queue.remove(0));
+        }
+        if self.settings.auto_play_catch_up_vods && !self.vod_queue.is_empty() {
+            return Some(self.vod_queue.remove(0));
+        }
+        None
+    }
+}
+
+#[derive(Clone)]
+pub struct AppManager {
+    pub inner: Arc<Mutex<InnerState>>,
+    pub http: Client,
+}
+
+impl AppManager {
+    pub fn new() -> Self {
+        let persisted = load_persisted();
+        Self {
+            inner: Arc::new(Mutex::new(InnerState::from_persisted(persisted))),
+            http: Client::new(),
+        }
+    }
+
+    pub async fn persist(&self) {
+        let data = self.inner.lock().await.to_persisted();
+        let _ = save_persisted(&data);
+    }
+
+    pub async fn snapshot(&self, app: &AppHandle) -> AppSnapshot {
+        let viewer_open = app.get_webview(VIEWER_WINDOW_LABEL).is_some();
+        let login_open = app.get_webview(LOGIN_WINDOW_LABEL).is_some();
+        self.inner.lock().await.snapshot(viewer_open, login_open)
+    }
+
+    pub async fn emit_state(&self, app: &AppHandle) {
+        let snap = self.snapshot(app).await;
+        let _ = app.emit("state-updated", snap);
+    }
+
+    fn default_slot_rect(app: &AppHandle) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+        let top_bar = 58.0;
+        if let Some(win) = app.get_window(MAIN_WINDOW_LABEL) {
+            if let Ok(inner) = win.inner_size() {
+                let scale = win.scale_factor().unwrap_or(1.0);
+                let w = (inner.width as f64 / scale).max(320.0);
+                let h = ((inner.height as f64 / scale) - top_bar).max(240.0);
+                return (LogicalPosition::new(0.0, top_bar), LogicalSize::new(w, h));
+            }
+        }
+        (LogicalPosition::new(0.0, top_bar), LogicalSize::new(1120.0, 700.0))
+    }
+
+    pub fn set_embedded_bounds(
+        app: &AppHandle,
+        label: &str,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        visible: bool,
+    ) {
+        if label != VIEWER_WINDOW_LABEL && label != LOGIN_WINDOW_LABEL {
+            return;
+        }
+        let Some(wv) = app.get_webview(label) else {
+            return;
+        };
+        if !visible || width < 10.0 || height < 10.0 {
+            let _ = wv.hide();
+            return;
+        }
+        let rect = Rect {
+            position: LogicalPosition::new(x, y).into(),
+            size: LogicalSize::new(width, height).into(),
+        };
+        let _ = wv.set_bounds(rect);
+        let _ = wv.show();
+    }
+
+    pub fn open_viewer_window(app: &AppHandle, url: &str, _title: &str) -> Result<(), String> {
+        if !is_allowed_twitch_url(url) {
+            return Err("Only official https://www.twitch.tv/ URLs are permitted.".into());
+        }
+        let parsed = url.parse().map_err(|e| format!("Invalid URL: {e}"))?;
+        if let Some(existing) = app.get_webview(VIEWER_WINDOW_LABEL) {
+            existing.navigate(parsed).map_err(|e| e.to_string())?;
+            let _ = existing.show();
+            return Ok(());
+        }
+        let main_win = app
+            .get_window(MAIN_WINDOW_LABEL)
+            .ok_or_else(|| "Main window not found.".to_string())?;
+        let (pos, size) = Self::default_slot_rect(app);
+        let builder = WebviewBuilder::new(VIEWER_WINDOW_LABEL, WebviewUrl::External(parsed));
+        main_win
+            .add_child(builder, pos, size)
+            .map_err(|e| format!("Failed to embed viewer webview: {e}"))?;
+        Ok(())
+    }
+
+    pub fn destroy_viewer_window(app: &AppHandle) -> bool {
+        if let Some(existing) = app.get_webview(VIEWER_WINDOW_LABEL) {
+            let _ = existing.close();
+            return true;
+        }
+        false
+    }
+
+    pub fn destroy_login_window(app: &AppHandle) -> bool {
+        if let Some(existing) = app.get_webview(LOGIN_WINDOW_LABEL) {
+            let _ = existing.close();
+            return true;
+        }
+        false
+    }
+
+    pub async fn start_redirect_login(&self, app: &AppHandle) {
+        let (client_id, redirect_uri) = {
+            let st = self.inner.lock().await;
+            (
+                st.settings.twitch_client_id.trim().to_string(),
+                st.settings.redirect_uri.trim().to_string(),
+            )
+        };
+        if client_id.is_empty() {
+            let mut st = self.inner.lock().await;
+            st.status_msg = "Enter your Twitch Public Client ID first.".into();
+            drop(st);
+            self.emit_state(app).await;
+            return;
+        }
+        if !redirect_uri.starts_with("http://localhost") && !redirect_uri.starts_with("http://127.0.0.1") && !redirect_uri.starts_with("https://") {
+            let mut st = self.inner.lock().await;
+            st.status_msg = "Redirect URI must start with http://localhost, http://127.0.0.1, or https://".into();
+            drop(st);
+            self.emit_state(app).await;
+            return;
+        }
+
+        // Cancel any previous device code poll or login window
+        Self::destroy_login_window(app);
+        let oauth_state = next_id("oauth");
+        let auth_url = build_implicit_auth_url(&client_id, &redirect_uri, &oauth_state);
+        let parsed = match auth_url.parse() {
+            Ok(u) => u,
+            Err(e) => {
+                let mut st = self.inner.lock().await;
+                st.status_msg = format!("Invalid OAuth URL: {e}");
+                drop(st);
+                self.emit_state(app).await;
+                return;
+            }
+        };
+
+        {
+            let mut st = self.inner.lock().await;
+            st.device_poll_gen += 1;
+            st.device_code = None;
+            st.status_msg = "Complete Twitch sign-in in the login window…".into();
+        }
+
+        let mgr = self.clone();
+        let app_cb = app.clone();
+        let cb_redirect = redirect_uri.clone();
+        let cb_state = oauth_state.clone();
+        let cb_client_id = client_id.clone();
+
+        let handled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handled_cb = handled.clone();
+
+        let main_win = match app.get_window(MAIN_WINDOW_LABEL) {
+            Some(w) => w,
+            None => {
+                let mut st = self.inner.lock().await;
+                st.status_msg = "Main window not found.".into();
+                drop(st);
+                self.emit_state(app).await;
+                return;
+            }
+        };
+        let (pos, size) = Self::default_slot_rect(app);
+
+        let builder = WebviewBuilder::new(LOGIN_WINDOW_LABEL, WebviewUrl::External(parsed))
+            .on_navigation(move |nav_url| {
+                let url_str = nav_url.as_str();
+                if let Some(outcome) = parse_oauth_redirect(url_str, &cb_redirect, &cb_state) {
+                    if handled_cb.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        return false;
+                    }
+                    let mgr2 = mgr.clone();
+                    let app2 = app_cb.clone();
+                    let cid2 = cb_client_id.clone();
+                    tauri::async_runtime::spawn(async move {
+                        Self::destroy_login_window(&app2);
+                        match outcome {
+                            RedirectOutcome::Token { access_token, scopes } => {
+                                match validate_token_full(&mgr2.http, &cid2, &access_token).await {
+                                    Some((acc, expires_in)) => {
+                                        let login_label = acc.login.clone();
+                                        {
+                                            let mut st = mgr2.inner.lock().await;
+                                            st.tokens = Some(StoredTokens {
+                                                access_token,
+                                                refresh_token: String::new(),
+                                                expires_at_epoch_seconds: now_epoch_secs() + expires_in,
+                                                scopes,
+                                            });
+                                            st.account = Some(acc);
+                                            st.status_msg = format!("Connected as @{login_label}.");
+                                        }
+                                        mgr2.persist().await;
+                                    }
+                                    None => {
+                                        let mut st = mgr2.inner.lock().await;
+                                        st.status_msg = "Twitch token validation failed. Check your Client ID.".into();
+                                    }
+                                }
+                            }
+                            RedirectOutcome::Error(msg) => {
+                                let mut st = mgr2.inner.lock().await;
+                                st.status_msg = msg;
+                            }
+                        }
+                        mgr2.emit_state(&app2).await;
+                    });
+                    return false;
+                }
+                true
+            });
+
+        if let Err(e) = main_win.add_child(builder, pos, size) {
+            let mut st = self.inner.lock().await;
+            st.status_msg = format!("Failed to embed login webview: {e}");
+        }
+        self.emit_state(app).await;
+    }
+
+    pub async fn cancel_login(&self, app: &AppHandle) {
+        Self::destroy_login_window(app);
+        {
+            let mut st = self.inner.lock().await;
+            st.device_poll_gen += 1;
+            st.device_code = None;
+            st.status_msg = "Twitch sign-in cancelled.".into();
+        }
+        self.emit_state(app).await;
+    }
+
+    pub async fn launch_entry(&self, app: &AppHandle, entry: QueueEntry) {
+        let url = entry.url.clone();
+        let title = format!("{} — Twitch Stream Queue", entry.broadcaster_name);
+        let name = entry.broadcaster_name.clone();
+        let kind_label = match entry.kind {
+            StreamKind::Live => "Live",
+            StreamKind::Vod => "VOD",
+        };
+        {
+            let mut st = self.inner.lock().await;
+            st.live_queue.retain(|x| x.id != entry.id);
+            st.vod_queue.retain(|x| x.id != entry.id);
+            st.active = Some(entry);
+            st.elapsed_sec = 0;
+            st.timer_running = true;
+            st.status_msg = format!("Playing {name} ({kind_label}).");
+        }
+        if let Err(e) = Self::open_viewer_window(app, &url, &title) {
+            let mut st = self.inner.lock().await;
+            st.status_msg = format!("Viewer launch error: {e}");
+        }
+        self.emit_state(app).await;
+    }
+
+    pub async fn complete_session(&self, app: &AppHandle, reason: &str) {
+        let (next_entry, should_destroy) = {
+            let mut st = self.inner.lock().await;
+            st.timer_running = false;
+            if let Some(active) = st.active.take() {
+                st.push_history(&active, reason);
+            }
+            st.elapsed_sec = 0;
+            let next = st.pop_next_entry();
+            let destroy = next.is_none() && st.settings.destroy_viewer_when_idle;
+            if destroy {
+                st.status_msg = "Viewer WebView destroyed — 0 MB viewer RAM used.".into();
+            }
+            (next, destroy)
+        };
+        self.persist().await;
+        if let Some(entry) = next_entry {
+            self.launch_entry(app, entry).await;
+        } else {
+            if should_destroy {
+                Self::destroy_viewer_window(app);
+            }
+            self.emit_state(app).await;
+        }
+    }
+
+    pub async fn shut_down_viewer(&self, app: &AppHandle) {
+        Self::destroy_viewer_window(app);
+        {
+            let mut st = self.inner.lock().await;
+            st.status_msg = "Viewer WebView destroyed — 0 MB viewer RAM used.".into();
+        }
+        self.emit_state(app).await;
+    }
+
+    pub async fn validate_saved_tokens(&self, app: &AppHandle) {
+        let (client_id, tokens) = {
+            let st = self.inner.lock().await;
+            (st.settings.twitch_client_id.trim().to_string(), st.tokens.clone())
+        };
+        if client_id.is_empty() {
+            return;
+        }
+        let Some(mut current) = tokens else {
+            return;
+        };
+        if current.expires_at_epoch_seconds.saturating_sub(now_epoch_secs()) < 900 {
+            if !current.refresh_token.is_empty() {
+                if let Some(rotated) = refresh_tokens(&self.http, &client_id, &current.refresh_token).await {
+                    current = rotated.clone();
+                    let mut st = self.inner.lock().await;
+                    st.tokens = Some(rotated);
+                } else {
+                    let mut st = self.inner.lock().await;
+                    st.tokens = None;
+                    st.account = None;
+                    drop(st);
+                    self.persist().await;
+                    self.emit_state(app).await;
+                    return;
+                }
+            }
+        }
+        let acc = validate_and_fetch_account(&self.http, &client_id, &current.access_token).await;
+        {
+            let mut st = self.inner.lock().await;
+            st.account = acc;
+        }
+        self.persist().await;
+        self.emit_state(app).await;
+    }
+
+    pub async fn start_device_login(&self, app: &AppHandle) {
+        let client_id = {
+            let st = self.inner.lock().await;
+            st.settings.twitch_client_id.trim().to_string()
+        };
+        if client_id.is_empty() {
+            let mut st = self.inner.lock().await;
+            st.status_msg = "Enter your Twitch Public Client ID first.".into();
+            drop(st);
+            self.emit_state(app).await;
+            return;
+        }
+        let dc = match request_device_code(&self.http, &client_id).await {
+            Ok(dc) => dc,
+            Err(e) => {
+                let mut st = self.inner.lock().await;
+                st.status_msg = e;
+                drop(st);
+                self.emit_state(app).await;
+                return;
+            }
+        };
+        let gen = {
+            let mut st = self.inner.lock().await;
+            st.device_poll_gen += 1;
+            st.device_code = Some(DeviceCodePrompt {
+                user_code: dc.user_code.clone(),
+                verification_uri: dc.verification_uri.clone(),
+            });
+            st.status_msg = "Approve in browser — polling Twitch…".into();
+            st.device_poll_gen
+        };
+        let _ = tauri_plugin_opener::open_url(&dc.verification_uri, None::<&str>);
+        self.emit_state(app).await;
+
+        let mgr = self.clone();
+        let app_clone = app.clone();
+        let device_code = dc.device_code;
+        let mut interval_secs = dc.interval.max(5);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
+                {
+                    let st = mgr.inner.lock().await;
+                    if st.device_poll_gen != gen || st.device_code.is_none() {
+                        break;
+                    }
+                }
+                match poll_device_token(&mgr.http, &client_id, &device_code).await {
+                    Ok(DevicePollResult::Ok(tokens)) => {
+                        let acc = validate_and_fetch_account(
+                            &mgr.http,
+                            &client_id,
+                            &tokens.access_token,
+                        )
+                        .await;
+                        {
+                            let mut st = mgr.inner.lock().await;
+                            if st.device_poll_gen != gen {
+                                break;
+                            }
+                            let login_label = acc
+                                .as_ref()
+                                .map(|a| a.login.clone())
+                                .unwrap_or_else(|| "viewer".into());
+                            st.tokens = Some(tokens);
+                            st.account = acc;
+                            st.device_code = None;
+                            st.status_msg = format!("Connected as @{login_label}.");
+                        }
+                        mgr.persist().await;
+                        mgr.emit_state(&app_clone).await;
+                        break;
+                    }
+                    Ok(DevicePollResult::Pending) => continue,
+                    Ok(DevicePollResult::SlowDown) => {
+                        interval_secs += 5;
+                    }
+                    Ok(DevicePollResult::Denied) => {
+                        let mut st = mgr.inner.lock().await;
+                        if st.device_poll_gen == gen {
+                            st.device_code = None;
+                            st.status_msg = "Authorization denied.".into();
+                        }
+                        drop(st);
+                        mgr.emit_state(&app_clone).await;
+                        break;
+                    }
+                    Ok(DevicePollResult::Expired) => {
+                        let mut st = mgr.inner.lock().await;
+                        if st.device_poll_gen == gen {
+                            st.device_code = None;
+                            st.status_msg = "Authorization expired.".into();
+                        }
+                        drop(st);
+                        mgr.emit_state(&app_clone).await;
+                        break;
+                    }
+                    Err(e) => {
+                        let mut st = mgr.inner.lock().await;
+                        if st.device_poll_gen == gen {
+                            st.device_code = None;
+                            st.status_msg = e;
+                        }
+                        drop(st);
+                        mgr.emit_state(&app_clone).await;
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    pub async fn refresh_live_statuses(&self, app: &AppHandle) {
+        let (client_id, access_token, enabled_ids) = {
+            let mut st = self.inner.lock().await;
+            let Some(access_token) = st.tokens.as_ref().map(|t| t.access_token.clone()) else {
+                st.status_msg = "Connect Twitch first.".into();
+                return;
+            };
+            let client_id = st.settings.twitch_client_id.trim().to_string();
+            if client_id.is_empty() {
+                return;
+            }
+            let ids: Vec<String> = st
+                .channels
+                .iter()
+                .filter(|c| c.enabled)
+                .map(|c| c.broadcaster_id.clone())
+                .collect();
+            st.last_poll_epoch_secs = now_epoch_secs();
+            (client_id, access_token, ids)
+        };
+        if enabled_ids.is_empty() {
+            self.emit_state(app).await;
+            return;
+        }
+
+        let res = fetch_live_streams_by_ids(&self.http, &client_id, &access_token, &enabled_ids).await;
+        let active_ended = match res {
+            Ok(live_map) => {
+                let mut st = self.inner.lock().await;
+                for ch in &mut st.channels {
+                    if let Some(live) = live_map.get(&ch.broadcaster_id) {
+                        ch.live_status = LiveStatus::Live;
+                        ch.stream_title = Some(live.title.clone());
+                        ch.stream_id = Some(live.id.clone());
+                    } else if ch.enabled {
+                        ch.live_status = LiveStatus::Offline;
+                        ch.stream_title = None;
+                        ch.stream_id = None;
+                    }
+                }
+                let mut prioritized: Vec<MonitoredChannel> =
+                    st.channels.iter().filter(|c| c.enabled).cloned().collect();
+                prioritized.sort_by(|a, b| b.priority.cmp(&a.priority));
+
+                let default_mins = st.settings.default_duration_minutes;
+                for ch in prioritized {
+                    let Some(live) = live_map.get(&ch.broadcaster_id) else {
+                        continue;
+                    };
+                    if !st.seen_broadcast_ids.insert(live.id.clone()) {
+                        continue;
+                    }
+                    st.live_queue.push(QueueEntry {
+                        id: next_id("q"),
+                        kind: StreamKind::Live,
+                        broadcaster_id: ch.broadcaster_id,
+                        broadcaster_name: ch.display_name,
+                        broadcaster_login: ch.login_name.clone(),
+                        title: if live.title.is_empty() {
+                            "Live Stream".into()
+                        } else {
+                            live.title.clone()
+                        },
+                        url: format!("https://www.twitch.tv/{}", ch.login_name),
+                        duration_minutes: ch.duration_override_minutes.unwrap_or(default_mins),
+                        source_id: live.id.clone(),
+                    });
+                }
+                let ended = matches!(
+                    &st.active,
+                    Some(a) if a.kind == StreamKind::Live && !live_map.contains_key(&a.broadcaster_id)
+                );
+                st.status_msg = format!(
+                    "Checked {} channel(s) — {} live.",
+                    enabled_ids.len(),
+                    live_map.len()
+                );
+                ended
+            }
+            Err(e) => {
+                let mut st = self.inner.lock().await;
+                for ch in &mut st.channels {
+                    ch.live_status = LiveStatus::Unknown;
+                }
+                st.status_msg = format!("Status check degraded (kept Unknown): {e}");
+                false
+            }
+        };
+
+        if active_ended {
+            self.complete_session(app, "BROADCAST_ENDED_DURING_PLAYBACK")
+                .await;
+        } else {
+            self.persist().await;
+            self.maybe_auto_start(app).await;
+            self.emit_state(app).await;
+        }
+    }
+
+    pub async fn maybe_auto_start(&self, app: &AppHandle) {
+        let viewer_open = app.get_webview(VIEWER_WINDOW_LABEL).is_some();
+        let (next, destroy) = {
+            let mut st = self.inner.lock().await;
+            if !st.monitoring || !st.settings.auto_start_queue || st.active.is_some() {
+                return;
+            }
+            let next = st.pop_next_entry();
+            let destroy = next.is_none() && st.settings.destroy_viewer_when_idle && viewer_open;
+            (next, destroy)
+        };
+        if let Some(entry) = next {
+            self.launch_entry(app, entry).await;
+        } else if destroy {
+            self.shut_down_viewer(app).await;
+        }
+    }
+
+    pub async fn add_channel(&self, app: &AppHandle, input: String) {
+        let Some(login) = extract_login(&input) else {
+            let mut st = self.inner.lock().await;
+            st.status_msg = "Enter a valid Twitch login or URL.".into();
+            drop(st);
+            self.emit_state(app).await;
+            return;
+        };
+        let (client_id, access_token) = {
+            let mut st = self.inner.lock().await;
+            let Some(ref tokens) = st.tokens else {
+                st.status_msg = "Connect Twitch first.".into();
+                drop(st);
+                self.emit_state(app).await;
+                return;
+            };
+            if st.channels.iter().any(|c| c.login_name == login) {
+                st.status_msg = "Channel already added.".into();
+                drop(st);
+                self.emit_state(app).await;
+                return;
+            }
+            (st.settings.twitch_client_id.trim().to_string(), tokens.access_token.clone())
+        };
+        match fetch_user_by_login(&self.http, &client_id, &access_token, &login).await {
+            Ok(ch) => {
+                let name = ch.display_name.clone();
+                let mut st = self.inner.lock().await;
+                st.channels.push(ch);
+                st.status_msg = format!("Added {name}.");
+                drop(st);
+                self.persist().await;
+            }
+            Err(e) => {
+                let mut st = self.inner.lock().await;
+                st.status_msg = e;
+            }
+        }
+        self.emit_state(app).await;
+    }
+
+    pub async fn import_followed(&self, app: &AppHandle) {
+        let (client_id, access_token, user_id) = {
+            let mut st = self.inner.lock().await;
+            let (Some(ref tokens), Some(ref acc)) = (&st.tokens, &st.account) else {
+                st.status_msg = "Connect Twitch first.".into();
+                drop(st);
+                self.emit_state(app).await;
+                return;
+            };
+            (
+                st.settings.twitch_client_id.trim().to_string(),
+                tokens.access_token.clone(),
+                acc.user_id.clone(),
+            )
+        };
+        match fetch_followed_channels(&self.http, &client_id, &access_token, &user_id).await {
+            Ok(followed) => {
+                let mut st = self.inner.lock().await;
+                let existing: HashSet<String> =
+                    st.channels.iter().map(|c| c.broadcaster_id.clone()).collect();
+                let added: Vec<MonitoredChannel> = followed
+                    .into_iter()
+                    .filter(|c| !existing.contains(&c.broadcaster_id))
+                    .collect();
+                let count = added.len();
+                st.channels.extend(added);
+                st.status_msg = format!("Imported {count} followed channel(s).");
+                drop(st);
+                self.persist().await;
+            }
+            Err(e) => {
+                let mut st = self.inner.lock().await;
+                st.status_msg = e;
+            }
+        }
+        self.emit_state(app).await;
+    }
+
+    pub async fn load_channel_vods(&self, app: &AppHandle, channel_id: String) -> bool {
+        let (client_id, access_token, ch) = {
+            let mut st = self.inner.lock().await;
+            let Some(ref tokens) = st.tokens else {
+                st.status_msg = "Connect Twitch first.".into();
+                drop(st);
+                self.emit_state(app).await;
+                return false;
+            };
+            let Some(ch) = st.channels.iter().find(|c| c.id == channel_id).cloned() else {
+                return false;
+            };
+            (st.settings.twitch_client_id.trim().to_string(), tokens.access_token.clone(), ch)
+        };
+        match fetch_recent_vods(
+            &self.http,
+            &client_id,
+            &access_token,
+            &ch.broadcaster_id,
+            &ch.display_name,
+            &ch.login_name,
+        )
+        .await
+        {
+            Ok(list) => {
+                let mut st = self.inner.lock().await;
+                st.status_msg = format!("Loaded {} recent VOD(s) for {}.", list.len(), ch.display_name);
+                st.vods = list;
+                drop(st);
+                self.emit_state(app).await;
+                true
+            }
+            Err(e) => {
+                let mut st = self.inner.lock().await;
+                st.status_msg = e;
+                drop(st);
+                self.emit_state(app).await;
+                false
+            }
+        }
+    }
+
+    pub async fn save_bookmark(
+        &self,
+        app: &AppHandle,
+        kind: StreamKind,
+        broadcaster_id: String,
+        broadcaster_name: String,
+        broadcaster_login: String,
+        title: String,
+        url: String,
+    ) {
+        {
+            let mut st = self.inner.lock().await;
+            if st.saved_streams.iter().any(|s| s.url == url) {
+                st.status_msg = "Stream already saved.".into();
+                drop(st);
+                self.emit_state(app).await;
+                return;
+            }
+            st.saved_streams.insert(
+                0,
+                SavedStream {
+                    id: next_id("saved"),
+                    kind,
+                    broadcaster_id,
+                    broadcaster_name,
+                    broadcaster_login,
+                    title: title.clone(),
+                    url,
+                    saved_at: now_epoch_millis(),
+                },
+            );
+            st.status_msg = format!("Saved '{title}' to Catch-Up bookmarks.");
+        }
+        self.persist().await;
+        self.emit_state(app).await;
+    }
+
+    pub async fn check_updates(&self, app: &AppHandle) {
+        let (repo, beta) = {
+            let st = self.inner.lock().await;
+            (st.settings.github_repo.clone(), st.settings.beta_channel)
+        };
+        match check_github_release(&repo, APP_VERSION, beta).await {
+            Ok(info) => {
+                let mut st = self.inner.lock().await;
+                st.status_msg = match &info {
+                    Some(u) => format!("Update available: v{}", u.version),
+                    None => "You are up to date.".into(),
+                };
+                st.update_info = info.map(|u| UpdateInfoDto {
+                    version: u.version,
+                    asset_name: u.asset_name,
+                    download_url: u.download_url,
+                    expected_sha256: u.expected_sha256,
+                    prerelease: u.prerelease,
+                });
+            }
+            Err(e) => {
+                let mut st = self.inner.lock().await;
+                st.status_msg = e;
+            }
+        }
+        self.emit_state(app).await;
+    }
+
+    pub async fn disconnect_twitch(&self, app: &AppHandle) {
+        {
+            let mut st = self.inner.lock().await;
+            st.device_poll_gen += 1;
+            st.device_code = None;
+            st.tokens = None;
+            st.account = None;
+            st.monitoring = false;
+            st.status_msg = "Disconnected from Twitch.".into();
+        }
+        Self::destroy_login_window(app);
+        Self::destroy_viewer_window(app);
+        self.persist().await;
+        self.emit_state(app).await;
+    }
+
+    pub async fn clear_all_data(&self, app: &AppHandle) {
+        clear_persisted();
+        {
+            let mut st = self.inner.lock().await;
+            *st = InnerState::from_persisted(PersistedData::default());
+            st.status_msg = "All local data cleared.".into();
+        }
+        Self::destroy_login_window(app);
+        Self::destroy_viewer_window(app);
+        self.emit_state(app).await;
+    }
+
+    pub fn spawn_background_loop(self, app: AppHandle) {
+        tauri::async_runtime::spawn(async move {
+            self.validate_saved_tokens(&app).await;
+            let mut tick_count: u64 = 0;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                tick_count += 1;
+
+                // 1) Session timer tick
+                let mut timer_completed = false;
+                let mut ui_dirty = false;
+                {
+                    let mut st = self.inner.lock().await;
+                    if st.timer_running {
+                        if let Some(ref active) = st.active {
+                            let target = active.duration_minutes.saturating_mul(60);
+                            st.elapsed_sec = st.elapsed_sec.saturating_add(1);
+                            ui_dirty = true;
+                            if st.elapsed_sec >= target {
+                                st.elapsed_sec = target;
+                                timer_completed = true;
+                            }
+                        }
+                    }
+                }
+                if timer_completed {
+                    self.complete_session(&app, "SESSION_COMPLETED_TIMER").await;
+                } else if ui_dirty {
+                    self.emit_state(&app).await;
+                }
+
+                // 2) Live channel monitoring poll
+                let should_poll = {
+                    let st = self.inner.lock().await;
+                    if st.monitoring && st.tokens.is_some() && !st.settings.twitch_client_id.trim().is_empty() {
+                        let interval = st.settings.polling_interval_seconds.max(30) as u64;
+                        now_epoch_secs().saturating_sub(st.last_poll_epoch_secs) >= interval
+                    } else {
+                        false
+                    }
+                };
+                if should_poll {
+                    self.refresh_live_statuses(&app).await;
+                }
+
+                // 3) Auto-start queue / viewer RAM sync every 3 seconds
+                if tick_count % 3 == 0 {
+                    self.maybe_auto_start(&app).await;
+                    self.emit_state(&app).await;
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_entry(id: &str, kind: StreamKind) -> QueueEntry {
+        QueueEntry {
+            id: id.into(),
+            kind,
+            broadcaster_id: "1".into(),
+            broadcaster_name: "Streamer".into(),
+            broadcaster_login: "streamer".into(),
+            title: "Title".into(),
+            url: "https://www.twitch.tv/streamer".into(),
+            duration_minutes: 15,
+            source_id: format!("src-{id}"),
+        }
+    }
+
+    #[test]
+    fn queue_prefers_live_then_optional_vod() {
+        let mut st = InnerState::from_persisted(PersistedData::default());
+        st.vod_queue.push(sample_entry("v1", StreamKind::Vod));
+        // Auto-play VODs defaults to false
+        assert!(st.pop_next_entry().is_none());
+        // Live always pops first
+        st.live_queue.push(sample_entry("l1", StreamKind::Live));
+        assert_eq!(st.pop_next_entry().unwrap().id, "l1");
+        // Enabling VOD catch-up pops the VOD
+        st.settings.auto_play_catch_up_vods = true;
+        assert_eq!(st.pop_next_entry().unwrap().id, "v1");
+    }
+
+    #[test]
+    fn history_is_capped_at_50() {
+        let mut st = InnerState::from_persisted(PersistedData::default());
+        let entry = sample_entry("e1", StreamKind::Live);
+        for i in 0..60 {
+            st.push_history(&entry, &format!("R{i}"));
+        }
+        assert_eq!(st.history.len(), 50);
+        assert_eq!(st.history[0].reason, "R59");
+    }
+}
