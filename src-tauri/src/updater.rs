@@ -182,6 +182,43 @@ fn normalize_repo(raw: &str) -> String {
     s.trim_end_matches('/').to_string()
 }
 
+fn select_setup_asset(assets: &[GitHubAsset], is_arm64: bool) -> Option<&GitHubAsset> {
+    let matches_arch = |name: &str| {
+        let l = name.to_ascii_lowercase();
+        let has_arm = l.contains("arm64") || l.contains("aarch64");
+        if is_arm64 { has_arm } else { !has_arm }
+    };
+    assets
+        .iter()
+        .find(|a| {
+            let l = a.name.to_ascii_lowercase();
+            l.contains("setup") && l.ends_with(".exe") && matches_arch(&a.name)
+        })
+        .or_else(|| {
+            assets
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe") && matches_arch(&a.name))
+        })
+}
+
+fn parse_expected_sha256_for_arch(body: &str, is_arm64: bool) -> Option<String> {
+    if is_arm64 {
+        for line in body.lines() {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("sha256") && (lower.contains("arm64") || lower.contains("aarch64")) {
+                if let Some(hex) = line
+                    .split(|c: char| !c.is_ascii_hexdigit())
+                    .find(|seg| seg.len() == 64)
+                {
+                    return Some(hex.to_ascii_lowercase());
+                }
+            }
+        }
+        return None;
+    }
+    parse_expected_sha256(body)
+}
+
 pub async fn check_github_release(
     repo: &str,
     current_version: &str,
@@ -255,11 +292,8 @@ pub async fn check_github_release(
         if !ver.is_newer_than(&current) {
             continue;
         }
-        let asset = r.assets.iter().find(|a| {
-            let l = a.name.to_ascii_lowercase();
-            l.contains("setup") && l.ends_with(".exe")
-        }).or_else(|| r.assets.iter().find(|a| a.name.to_ascii_lowercase().ends_with(".exe")));
-        let Some(asset) = asset else {
+        let is_arm64 = cfg!(target_arch = "aarch64");
+        let Some(asset) = select_setup_asset(&r.assets, is_arm64) else {
             continue;
         };
         if !asset.browser_download_url.starts_with("https://") {
@@ -269,7 +303,10 @@ pub async fn check_github_release(
             version: format!("{}.{}.{}{}", ver.major, ver.minor, ver.patch, ver.prerelease.as_deref().map(|p| format!("-{p}")).unwrap_or_default()),
             asset_name: asset.name.clone(),
             download_url: asset.browser_download_url.clone(),
-            expected_sha256: r.body.as_deref().and_then(parse_expected_sha256),
+            expected_sha256: r
+                .body
+                .as_deref()
+                .and_then(|b| parse_expected_sha256_for_arch(b, is_arm64)),
             prerelease: r.prerelease,
             release_notes: clean_release_notes(r.body.as_deref()),
         };
@@ -446,5 +483,27 @@ mod tests {
         assert_eq!(parse_expected_sha256(&notes), Some(hash.clone()));
         assert!(verify_sha256(data, &hash));
         assert!(!verify_sha256(b"tampered", &hash));
+    }
+
+    #[test]
+    fn selects_matching_arch_setup_asset() {
+        let assets = vec![
+            GitHubAsset {
+                name: "TwitchStreamQueuePC-Setup-0.1.2-beta.10-arm64.exe".into(),
+                browser_download_url: "https://example.com/arm64.exe".into(),
+            },
+            GitHubAsset {
+                name: "TwitchStreamQueuePC-Setup-0.1.2-beta.10.exe".into(),
+                browser_download_url: "https://example.com/x64.exe".into(),
+            },
+        ];
+        assert_eq!(
+            select_setup_asset(&assets, false).unwrap().name,
+            "TwitchStreamQueuePC-Setup-0.1.2-beta.10.exe"
+        );
+        assert_eq!(
+            select_setup_asset(&assets, true).unwrap().name,
+            "TwitchStreamQueuePC-Setup-0.1.2-beta.10-arm64.exe"
+        );
     }
 }

@@ -162,13 +162,17 @@ jobs:
         run: |
           ver="${{ needs.meta.outputs.version }}"
           sha_x64=$(cut -d' ' -f1 "release-assets/TwitchStreamQueuePC-Setup-${ver}.exe.sha256" 2>/dev/null || echo "")
+          sha_arm64=$(cut -d' ' -f1 "release-assets/TwitchStreamQueuePC-Setup-${ver}-arm64.exe.sha256" 2>/dev/null || echo "")
           {
             echo "### Twitch Stream Queue PC v${ver} (${{ needs.meta.outputs.channel }})"
             echo ""
             if [ -n "$sha_x64" ]; then
               echo "SHA256: ${sha_x64}"
-              echo ""
             fi
+            if [ -n "$sha_arm64" ]; then
+              echo "SHA256-ARM64: ${sha_arm64}"
+            fi
+            echo ""
             echo "**Downloads:**"
             echo "- **Windows x64:** \`TwitchStreamQueuePC-Setup-${ver}.exe\`"
             echo "- **Windows ARM64:** \`TwitchStreamQueuePC-Setup-${ver}-arm64.exe\`"
