@@ -1,6 +1,6 @@
 [package]
 name = "twitch-stream-queue-pc"
-version = "0.1.1"
+version = "2.1.0"
 description = "Twitch Stream Queue & Catch-Up for Windows (Pure Rust + WebView2)"
 edition = "2021"
 

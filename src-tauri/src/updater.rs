@@ -162,7 +162,7 @@ fn clean_release_notes(body: Option<&str>) -> String {
     raw.lines()
         .filter(|line| {
             let l = line.trim().to_ascii_lowercase();
-            !l.starts_with("sha256:") && !l.starts_with("sha-256:")
+            !l.starts_with("sha256") && !l.starts_with("sha-256")
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -202,21 +202,22 @@ fn select_setup_asset(assets: &[GitHubAsset], is_arm64: bool) -> Option<&GitHubA
 }
 
 fn parse_expected_sha256_for_arch(body: &str, is_arm64: bool) -> Option<String> {
-    if is_arm64 {
-        for line in body.lines() {
-            let lower = line.to_ascii_lowercase();
-            if lower.contains("sha256") && (lower.contains("arm64") || lower.contains("aarch64")) {
-                if let Some(hex) = line
-                    .split(|c: char| !c.is_ascii_hexdigit())
-                    .find(|seg| seg.len() == 64)
-                {
-                    return Some(hex.to_ascii_lowercase());
-                }
+    for line in body.lines() {
+        let lower = line.to_ascii_lowercase();
+        let is_arm_line = lower.contains("arm64") || lower.contains("aarch64");
+        if lower.contains("sha256") && (is_arm64 == is_arm_line) {
+            if let Some(hex) = line
+                .split(|c: char| !c.is_ascii_hexdigit())
+                .find(|seg| seg.len() == 64)
+            {
+                return Some(hex.to_ascii_lowercase());
             }
         }
-        return None;
     }
-    parse_expected_sha256(body)
+    if !is_arm64 {
+        return parse_expected_sha256(body);
+    }
+    None
 }
 
 pub async fn check_github_release(

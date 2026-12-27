@@ -33,6 +33,7 @@ jobs:
       channel: ${{ steps.meta.outputs.channel }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       make_latest: ${{ steps.meta.outputs.make_latest }}
+      build_all_platforms: ${{ steps.meta.outputs.build_all_platforms }}
     steps:
       - uses: actions/checkout@v4
       - name: Compute version and channel
@@ -54,10 +55,14 @@ jobs:
               $channel = "beta"
             }
           }
+          $allPlatforms = ($channel -eq 'stable') -or ("${{ github.event_name }}" -eq "workflow_dispatch")
+          $isPre = ($channel -eq 'beta').ToString().ToLower()
+          $isLatest = ($channel -eq 'stable').ToString().ToLower()
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "channel=$channel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "prerelease=$($channel -eq 'beta')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "make_latest=$($channel -eq 'stable')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "prerelease=$isPre" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "make_latest=$isLatest" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "build_all_platforms=$($allPlatforms.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
   build-windows-x64:
     needs: meta
@@ -65,6 +70,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> src-tauri/target"
+          key: win-x64
+      - name: Stamp version into manifests
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.meta.outputs.version }}"
+          (Get-Content "src-tauri/Cargo.toml" -Raw) -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$ver`"" | Set-Content "src-tauri/Cargo.toml" -NoNewline
+          $conf = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $conf.version = $ver
+          $conf | ConvertTo-Json -Depth 10 | Set-Content "src-tauri/tauri.conf.json"
       - name: Run Rust unit tests
         env:
           CARGO_TARGET_DIR: src-tauri/target
@@ -89,12 +106,25 @@ jobs:
 
   build-windows-arm64:
     needs: meta
+    if: needs.meta.outputs.build_all_platforms == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> src-tauri/target"
+          key: win-arm64
+      - name: Stamp version into manifests
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.meta.outputs.version }}"
+          (Get-Content "src-tauri/Cargo.toml" -Raw) -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$ver`"" | Set-Content "src-tauri/Cargo.toml" -NoNewline
+          $conf = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $conf.version = $ver
+          $conf | ConvertTo-Json -Depth 10 | Set-Content "src-tauri/tauri.conf.json"
       - name: Build Windows ARM64 binary
         env:
           CARGO_TARGET_DIR: src-tauri/target
@@ -115,10 +145,23 @@ jobs:
 
   build-linux:
     needs: meta
+    if: needs.meta.outputs.build_all_platforms == 'true'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> src-tauri/target"
+          key: linux-x64
+      - name: Stamp version into manifests
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.meta.outputs.version }}"
+          (Get-Content "src-tauri/Cargo.toml" -Raw) -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$ver`"" | Set-Content "src-tauri/Cargo.toml" -NoNewline
+          $conf = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $conf.version = $ver
+          $conf | ConvertTo-Json -Depth 10 | Set-Content "src-tauri/tauri.conf.json"
       - name: Install Linux WebKitGTK dependencies
         run: |
           sudo apt-get update
@@ -133,8 +176,10 @@ jobs:
             file \
             libxdo-dev \
             libssl-dev
-      - name: Install tauri-cli
-        run: cargo install tauri-cli --version "^2" --locked
+      - name: Install prebuilt tauri-cli
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli
       - name: Build Linux bundles (.deb & .AppImage)
         working-directory: src-tauri
         run: cargo tauri build --bundles deb,appimage
@@ -151,6 +196,7 @@ jobs:
 
   publish-release:
     needs: [meta, build-windows-x64, build-windows-arm64, build-linux]
+    if: always() && needs.meta.result == 'success' && needs.build-windows-x64.result == 'success' && (needs.build-windows-arm64.result == 'success' || needs.build-windows-arm64.result == 'skipped') && (needs.build-linux.result == 'success' || needs.build-linux.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -175,8 +221,12 @@ jobs:
             echo ""
             echo "**Downloads:**"
             echo "- **Windows x64:** \`TwitchStreamQueuePC-Setup-${ver}.exe\`"
-            echo "- **Windows ARM64:** \`TwitchStreamQueuePC-Setup-${ver}-arm64.exe\`"
-            echo "- **Linux x64:** \`.deb\` and \`.AppImage\`"
+            if [ -n "$sha_arm64" ]; then
+              echo "- **Windows ARM64:** \`TwitchStreamQueuePC-Setup-${ver}-arm64.exe\`"
+            fi
+            if ls release-assets/*.deb release-assets/*.AppImage >/dev/null 2>&1; then
+              echo "- **Linux x64:** \`.deb\` and \`.AppImage\`"
+            fi
           } > release_notes.md
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

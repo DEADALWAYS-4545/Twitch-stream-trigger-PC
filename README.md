@@ -1,6 +1,14 @@
-# Twitch Stream Queue PC (Pure Rust + WebView2)
+# Twitch Stream Queue PC `v2.1.0` (Pure Rust + WebView2)
 
 A lightweight **100% Rust + WebView2 (Tauri 2)** desktop app with **zero Node.js, npm, React, TypeScript, or bundler required**. It monitors your Twitch channels, plays live streams and VODs inside the main window, and **completely destroys the player WebView when idle (0 MB viewer RAM)**.
+
+## What's New in v2.1.0
+
+- **Architecture-aware auto-updater:** Automatically selects the matching **Windows x64** or **ARM64** installer and verifies its matching SHA-256 digest.
+- **Exact in-app version stamping:** CI stamps the real release version into `Cargo.toml` and `tauri.conf.json` before compiling, and properly marks Beta releases as pre-releases.
+- **Watch buttons:** Direct **Watch** buttons on live channels and recent VODs (replaces Save).
+- **Smooth Notification Center:** Click anywhere outside to close, zero flicker/reload, and shrinks the embedded player side-by-side instead of hiding behind WebView2.
+- **Faster CI builds:** Rust build caching (`Swatinem/rust-cache@v2`), prebuilt `tauri-cli`, and x64-only Beta builds on `main` (all 3 platforms on `v*.*.*` Stable tags).
 
 ## Download Installers
 
