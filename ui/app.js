@@ -251,24 +251,23 @@
         `;
       }
       return `
+        ${updateBanner}
         <div class="card hero col">
           <h2>Sign in to Twitch</h2>
-          <p class="sub">Connect your account to watch live channels automatically.</p>
+          <p class="sub">Opens in your normal browser (already signed in to Twitch).</p>
           <div class="row mt8">
             <input id="dash-client-id" class="grow" type="text" placeholder="Enter your Twitch Client ID" value="${esc(clientIdDraft)}" />
-            <button class="btn" data-action="start-redirect-login">Sign in</button>
+            <button class="btn" data-action="start-login">Stay Signed In (Recommended)</button>
+            <button class="btn secondary" data-action="start-redirect-login">Browser Redirect (~4h)</button>
           </div>
+          <span class="muted">Why? Twitch's browser redirect token lasts ~4 hours (no refresh token). Device code auto-renews in the background so you stay signed in.</span>
           <details id="setup-help" class="inline mt8">
             <summary>First time? Setup help</summary>
             <div class="col mt8">
-              <span class="muted">Add this Redirect URL in your Twitch Developer Console:</span>
+              <span class="muted">If using Browser Redirect, add this Redirect URL in your Twitch Developer Console:</span>
               <div class="row">
                 <code>${esc(s.settings.redirectUri)}</code>
                 <button class="btn secondary sm" data-action="copy-redirect">Copy</button>
-              </div>
-              <div class="row mt8">
-                <span class="muted">Trouble with redirect?</span>
-                <button class="btn ghost sm" data-action="start-login">Use device code instead</button>
               </div>
             </div>
           </details>
@@ -836,7 +835,7 @@
     else if (action === "global-login") {
       if ((clientIdDraft || snap.settings.twitchClientId || "").trim()) {
         saveSettingsPatch({ twitchClientId: clientIdDraft || snap.settings.twitchClientId, redirectUri: redirectUriDraft });
-        setTimeout(() => safeInvoke("start_redirect_login"), 50);
+        setTimeout(() => safeInvoke("start_device_login"), 50);
       } else {
         activeTab = "home";
         render();

@@ -319,6 +319,18 @@ impl AppManager {
         false
     }
 
+    fn parse_redirect_port(redirect_uri: &str) -> u16 {
+        let after_scheme = redirect_uri
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(redirect_uri);
+        let host_port = after_scheme.split('/').next().unwrap_or(after_scheme);
+        host_port
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+            .unwrap_or(17563)
+    }
+
     pub async fn start_redirect_login(&self, app: &AppHandle) {
         let (client_id, redirect_uri) = {
             let st = self.inner.lock().await;
@@ -334,35 +346,47 @@ impl AppManager {
             self.emit_state(app).await;
             return;
         }
-        if !redirect_uri.starts_with("http://localhost") && !redirect_uri.starts_with("http://127.0.0.1") && !redirect_uri.starts_with("https://") {
+        if !redirect_uri.starts_with("http://localhost") && !redirect_uri.starts_with("http://127.0.0.1") {
             let mut st = self.inner.lock().await;
-            st.status_msg = "Redirect URI must start with http://localhost, http://127.0.0.1, or https://".into();
+            st.status_msg = "Redirect URI must start with http://localhost or http://127.0.0.1".into();
             drop(st);
             self.emit_state(app).await;
             return;
         }
 
-        // Cancel any previous device code poll or login window
-        Self::destroy_login_window(app);
-        let oauth_state = next_id("oauth");
-        let auth_url = build_implicit_auth_url(&client_id, &redirect_uri, &oauth_state);
-        let parsed = match auth_url.parse() {
-            Ok(u) => u,
+        let port = Self::parse_redirect_port(&redirect_uri);
+        let listener = match std::net::TcpListener::bind(("127.0.0.1", port)) {
+            Ok(l) => l,
             Err(e) => {
                 let mut st = self.inner.lock().await;
-                st.status_msg = format!("Invalid OAuth URL: {e}");
+                st.status_msg = format!("Could not open local callback port {port}: {e}");
                 drop(st);
                 self.emit_state(app).await;
                 return;
             }
         };
+        let _ = listener.set_nonblocking(true);
 
-        {
+        Self::destroy_login_window(app);
+        let oauth_state = next_id("oauth");
+        let auth_url = build_implicit_auth_url(&client_id, &redirect_uri, &oauth_state);
+
+        let gen = {
             let mut st = self.inner.lock().await;
             st.device_poll_gen += 1;
             st.device_code = None;
-            st.status_msg = "Complete Twitch sign-in in the login window…".into();
+            st.status_msg = "Complete Twitch sign-in in your browser…".into();
+            st.device_poll_gen
+        };
+
+        if let Err(e) = tauri_plugin_opener::open_url(&auth_url, None::<&str>) {
+            let mut st = self.inner.lock().await;
+            st.status_msg = format!("Failed to open browser: {e}");
+            drop(st);
+            self.emit_state(app).await;
+            return;
         }
+        self.emit_state(app).await;
 
         let mgr = self.clone();
         let app_cb = app.clone();
@@ -370,74 +394,138 @@ impl AppManager {
         let cb_state = oauth_state.clone();
         let cb_client_id = client_id.clone();
 
-        let handled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let handled_cb = handled.clone();
+        tauri::async_runtime::spawn(async move {
+            use std::io::{Read, Write};
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
 
-        let main_win = match app.get_window(MAIN_WINDOW_LABEL) {
-            Some(w) => w,
-            None => {
-                let mut st = self.inner.lock().await;
-                st.status_msg = "Main window not found.".into();
-                drop(st);
-                self.emit_state(app).await;
-                return;
-            }
-        };
-        let (pos, size) = Self::default_slot_rect(app);
-
-        let builder = WebviewBuilder::new(LOGIN_WINDOW_LABEL, WebviewUrl::External(parsed))
-            .on_navigation(move |nav_url| {
-                let url_str = nav_url.as_str();
-                if let Some(outcome) = parse_oauth_redirect(url_str, &cb_redirect, &cb_state) {
-                    if handled_cb.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                        return false;
+            loop {
+                if std::time::Instant::now() >= deadline {
+                    let mut st = mgr.inner.lock().await;
+                    if st.device_poll_gen == gen {
+                        st.status_msg = "Browser sign-in timed out.".into();
                     }
-                    let mgr2 = mgr.clone();
-                    let app2 = app_cb.clone();
-                    let cid2 = cb_client_id.clone();
-                    tauri::async_runtime::spawn(async move {
-                        Self::destroy_login_window(&app2);
-                        match outcome {
-                            RedirectOutcome::Token { access_token, scopes } => {
-                                match validate_token_full(&mgr2.http, &cid2, &access_token).await {
-                                    Some((acc, expires_in)) => {
-                                        let login_label = acc.login.clone();
-                                        {
-                                            let mut st = mgr2.inner.lock().await;
-                                            st.tokens = Some(StoredTokens {
-                                                access_token,
-                                                refresh_token: String::new(),
-                                                expires_at_epoch_seconds: now_epoch_secs() + expires_in,
-                                                scopes,
-                                            });
-                                            st.account = Some(acc);
-                                            st.status_msg = format!("Connected as @{login_label}.");
+                    drop(st);
+                    mgr.emit_state(&app_cb).await;
+                    break;
+                }
+                {
+                    let st = mgr.inner.lock().await;
+                    if st.device_poll_gen != gen {
+                        break;
+                    }
+                }
+
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                        let mut buf = [0u8; 8192];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            continue;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        let first_line = req.lines().next().unwrap_or("");
+
+                        if first_line.starts_with("POST /callback/finish ") {
+                            let body = req
+                                .split_once("\r\n\r\n")
+                                .map(|(_, b)| b.trim().to_string())
+                                .unwrap_or_default();
+                            let synthetic = format!("{cb_redirect}{body}");
+                            let outcome = parse_oauth_redirect(&synthetic, &cb_redirect, &cb_state);
+
+                            let (reply_status, reply_msg) = match outcome {
+                                Some(RedirectOutcome::Token { access_token, scopes }) => {
+                                    match validate_token_full(&mgr.http, &cb_client_id, &access_token).await {
+                                        Some((acc, expires_in)) => {
+                                            let login_label = acc.login.clone();
+                                            let mins = expires_in / 60;
+                                            {
+                                                let mut st = mgr.inner.lock().await;
+                                                st.tokens = Some(StoredTokens {
+                                                    access_token,
+                                                    refresh_token: String::new(),
+                                                    expires_at_epoch_seconds: now_epoch_secs() + expires_in,
+                                                    scopes,
+                                                });
+                                                st.account = Some(acc);
+                                                st.status_msg = format!(
+                                                    "Connected as @{login_label} (browser token expires in ~{mins} min — use Device Code for auto-renew)."
+                                                );
+                                            }
+                                            mgr.persist().await;
+                                            AppManager::bring_main_window_to_front(&app_cb);
+                                            mgr.emit_state(&app_cb).await;
+                                            ("200 OK", format!("Signed in as @{login_label}! You can close this tab."))
                                         }
-                                        mgr2.persist().await;
-                                    }
-                                    None => {
-                                        let mut st = mgr2.inner.lock().await;
-                                        st.status_msg = "Twitch token validation failed. Check your Client ID.".into();
+                                        None => {
+                                            let mut st = mgr.inner.lock().await;
+                                            st.status_msg = "Twitch token validation failed. Check your Client ID.".into();
+                                            drop(st);
+                                            mgr.emit_state(&app_cb).await;
+                                            ("400 Bad Request", "Token validation failed.".to_string())
+                                        }
                                     }
                                 }
-                            }
-                            RedirectOutcome::Error(msg) => {
-                                let mut st = mgr2.inner.lock().await;
-                                st.status_msg = msg;
-                            }
-                        }
-                        mgr2.emit_state(&app2).await;
-                    });
-                    return false;
-                }
-                true
-            });
+                                Some(RedirectOutcome::Error(msg)) => {
+                                    let mut st = mgr.inner.lock().await;
+                                    st.status_msg = msg.clone();
+                                    drop(st);
+                                    mgr.emit_state(&app_cb).await;
+                                    ("400 Bad Request", msg)
+                                }
+                                None => ("400 Bad Request", "Invalid callback payload.".to_string()),
+                            };
 
-        if let Err(e) = main_win.add_child(builder, pos, size) {
-            let mut st = self.inner.lock().await;
-            st.status_msg = format!("Failed to embed login webview: {e}");
-        }
-        self.emit_state(app).await;
+                            let resp = format!(
+                                "HTTP/1.1 {reply_status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_msg}",
+                                reply_msg.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                            break;
+                        } else if first_line.starts_with("GET /callback") {
+                            let html = r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Twitch Stream Queue PC</title>
+<style>body{background:#0f0f12;color:#f3f3f7;font-family:"Segoe UI",system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
+.card{background:#18181d;border:1px solid #2e2e38;border-radius:14px;padding:28px 34px;text-align:center;max-width:420px}
+h2{margin:0 0 8px}p{color:#9a9aa8;font-size:14px;margin:0}</style></head>
+<body><div class="card"><h2 id="t">Finishing sign-in…</h2><p id="m">Sending login back to Twitch Stream Queue PC.</p></div>
+<script>
+(async () => {
+  const payload = window.location.hash || window.location.search || "";
+  try {
+    const res = await fetch("/callback/finish", { method: "POST", body: payload });
+    const text = await res.text();
+    document.getElementById("t").textContent = res.ok ? "All set!" : "Sign-in failed";
+    document.getElementById("m").textContent = text;
+    if (res.ok) setTimeout(() => window.close(), 1200);
+  } catch (e) {
+    document.getElementById("t").textContent = "Could not reach app";
+    document.getElementById("m").textContent = String(e);
+  }
+})();
+</script></body></html>"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                                html.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        } else {
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                }
+            }
+        });
     }
 
     pub async fn cancel_login(&self, app: &AppHandle) {
