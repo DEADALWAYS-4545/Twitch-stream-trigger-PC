@@ -95,9 +95,10 @@
     if (activeToasts.length > 3) activeToasts.shift();
     setTimeout(() => {
       activeToasts = activeToasts.filter((t) => t.id !== id);
-      renderOverlaysOnly();
+      renderToastsOnly();
     }, 4000);
-    renderOverlaysOnly();
+    renderToastsOnly();
+    if (notifOpen) renderNotifCenterOnly();
   }
 
   function safeInvoke(cmd, args) {
@@ -141,8 +142,14 @@
 
   window.addEventListener("resize", () => syncEmbeddedWebviews());
 
-  function renderOverlaysHtml() {
-    const centerHtml = !notifOpen ? "" : `
+  function renderNotifCenterOnly() {
+    const layer = document.getElementById("notif-center-layer");
+    if (!layer) return;
+    if (!notifOpen) {
+      layer.innerHTML = "";
+      return;
+    }
+    layer.innerHTML = `
       <div class="notif-center" id="notif-center">
         <div class="notif-header">
           <span>Notifications (${notifications.length})</span>
@@ -163,21 +170,22 @@
         </div>
       </div>
     `;
+  }
 
-    const toastsHtml = activeToasts.length === 0 || activeTab === "player" ? "" : `
+  function renderToastsOnly() {
+    const layer = document.getElementById("toast-layer");
+    if (!layer) return;
+    if (activeToasts.length === 0 || activeTab === "player") {
+      layer.innerHTML = "";
+      return;
+    }
+    layer.innerHTML = `
       <div class="toast-stack" id="toast-stack">
         ${activeToasts.map((t) => `
           <div class="toast-pop" data-dismiss-toast="${t.id}">${esc(t.msg)}</div>
         `).join("")}
       </div>
     `;
-
-    return centerHtml + toastsHtml;
-  }
-
-  function renderOverlaysOnly() {
-    const layer = document.getElementById("overlay-layer");
-    if (layer) layer.innerHTML = renderOverlaysHtml();
   }
 
   function preserveAndRender() {
@@ -414,7 +422,7 @@
             </div>
             <div class="row nowrap">
               <button class="btn secondary sm" data-action="load-vods" data-id="${esc(ch.id)}">VODs</button>
-              ${ch.liveStatus === "Live" ? `<button class="btn secondary sm" data-action="save-channel" data-id="${esc(ch.id)}">Save</button>` : ""}
+              ${ch.liveStatus === "Live" ? `<button class="btn sm" data-action="watch-channel" data-id="${esc(ch.id)}">Watch</button>` : ""}
               <button class="btn ghost sm" data-action="remove-channel" data-id="${esc(ch.id)}">Remove</button>
             </div>
           </div>
@@ -435,8 +443,8 @@
                 <span class="muted">${esc(v.broadcasterName)} · ${esc(v.duration)}</span>
               </div>
               <div class="row nowrap">
-                <button class="btn sm" data-action="queue-vod" data-id="${esc(v.id)}">+ Watch List</button>
-                <button class="btn secondary sm" data-action="save-vod" data-id="${esc(v.id)}">Save</button>
+                <button class="btn sm" data-action="watch-vod" data-id="${esc(v.id)}">Watch</button>
+                <button class="btn secondary sm" data-action="queue-vod" data-id="${esc(v.id)}">+ Watch List</button>
               </div>
             </div>
           `).join("")}
@@ -786,11 +794,22 @@
   }
 
   document.addEventListener("click", async (ev) => {
+    // Close Notification Center when clicking anywhere outside it (and not on the bell button)
+    if (
+      notifOpen &&
+      !ev.target.closest("#notif-center") &&
+      !ev.target.closest('[data-action="toggle-notifs"]')
+    ) {
+      notifOpen = false;
+      renderNotifCenterOnly();
+      syncEmbeddedWebviews();
+    }
+
     const dismissEl = ev.target.closest("[data-dismiss-toast]");
     if (dismissEl) {
       const id = Number(dismissEl.dataset.dismissToast);
       activeToasts = activeToasts.filter((t) => t.id !== id);
-      renderOverlaysOnly();
+      renderToastsOnly();
       return;
     }
 
@@ -812,6 +831,8 @@
     if (tabBtn) {
       activeTab = tabBtn.dataset.tab;
       notifOpen = false;
+      renderNotifCenterOnly();
+      renderToastsOnly();
       render();
       return;
     }
@@ -835,14 +856,16 @@
     if (action === "toggle-notifs") {
       notifOpen = !notifOpen;
       if (notifOpen) unreadNotifs = 0;
-      renderOverlaysOnly();
+      renderNotifCenterOnly();
+      syncEmbeddedWebviews();
       preserveAndRender();
       return;
     }
     if (action === "clear-notifs") {
       notifications = [];
       unreadNotifs = 0;
-      renderOverlaysOnly();
+      renderNotifCenterOnly();
+      preserveAndRender();
       return;
     }
     if (action === "close-viewer") safeInvoke("close_twitch_viewer");
@@ -864,7 +887,6 @@
     } else if (action === "copy-redirect") {
       navigator.clipboard?.writeText(snap.settings.redirectUri || redirectUriDraft).catch(() => {});
       pushNotification("Redirect URL copied to clipboard.");
-      renderOverlaysOnly();
     } else if (action === "cancel-login") safeInvoke("cancel_device_login");
     else if (action === "open-url") safeInvoke("open_external_url", { url: btn.dataset.url });
     else if (action === "toggle-timer") safeInvoke("toggle_timer");
@@ -904,7 +926,9 @@
       await new Promise((r) => setTimeout(r, 400));
       checkingLive = false;
       preserveAndRender();
-    } else if (action === "remove-channel") safeInvoke("remove_channel", { id: btn.dataset.id });
+    } else if (action === "watch-channel") safeInvoke("watch_channel", { id: btn.dataset.id });
+    else if (action === "watch-vod") safeInvoke("watch_vod", { vodId: btn.dataset.id });
+    else if (action === "remove-channel") safeInvoke("remove_channel", { id: btn.dataset.id });
     else if (action === "load-vods") await invoke("load_channel_vods", { channelId: btn.dataset.id });
     else if (action === "save-channel") {
       const ch = snap.channels.find((c) => c.id === btn.dataset.id);
@@ -999,8 +1023,13 @@
     if (next.loginOpen && !prevLoginOpen) activeTab = "login";
     else if (!next.loginOpen && prevLoginOpen && activeTab === "login") activeTab = "home";
 
-    if (next.viewerOpen && !prevViewerOpen) activeTab = "player";
-    else if (!next.viewerOpen && prevViewerOpen && activeTab === "player") activeTab = "home";
+    if (next.viewerOpen && !prevViewerOpen) {
+      activeTab = "player";
+      renderToastsOnly();
+    } else if (!next.viewerOpen && prevViewerOpen && activeTab === "player") {
+      activeTab = "home";
+      renderToastsOnly();
+    }
 
     prevLoginOpen = !!next.loginOpen;
     prevViewerOpen = !!next.viewerOpen;

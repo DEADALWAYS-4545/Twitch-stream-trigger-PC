@@ -237,6 +237,60 @@ async fn add_channel(
 }
 
 #[tauri::command]
+async fn watch_channel(
+    app: AppHandle,
+    mgr: State<'_, AppManager>,
+    id: String,
+) -> Result<(), String> {
+    let entry = {
+        let st = mgr.inner.lock().await;
+        st.channels.iter().find(|c| c.id == id).map(|c| QueueEntry {
+            id: next_id("mc"),
+            kind: StreamKind::Live,
+            broadcaster_id: c.broadcaster_id.clone(),
+            broadcaster_name: c.display_name.clone(),
+            broadcaster_login: c.login_name.clone(),
+            title: c.stream_title.clone().unwrap_or_else(|| "Live Stream".into()),
+            url: format!("https://www.twitch.tv/{}", c.login_name),
+            duration_minutes: c
+                .duration_override_minutes
+                .unwrap_or(st.settings.default_duration_minutes),
+            source_id: c.stream_id.clone().unwrap_or_else(|| c.broadcaster_id.clone()),
+        })
+    };
+    if let Some(e) = entry {
+        mgr.launch_entry(&app, e, true).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn watch_vod(
+    app: AppHandle,
+    mgr: State<'_, AppManager>,
+    vod_id: String,
+) -> Result<(), String> {
+    let entry = {
+        let st = mgr.inner.lock().await;
+        st.vods.iter().find(|v| v.id == vod_id).map(|v| QueueEntry {
+            id: next_id("mv"),
+            kind: StreamKind::Vod,
+            broadcaster_id: v.broadcaster_id.clone(),
+            broadcaster_name: v.broadcaster_name.clone(),
+            broadcaster_login: v.broadcaster_login.clone(),
+            title: v.title.clone(),
+            url: v.url.clone(),
+            duration_minutes: st.settings.default_duration_minutes,
+            source_id: v.id.clone(),
+        })
+    };
+    if let Some(e) = entry {
+        mgr.launch_entry(&app, e, true).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn remove_channel(
     app: AppHandle,
     mgr: State<'_, AppManager>,
@@ -486,6 +540,8 @@ pub fn run() {
             launch_queue_item,
             remove_queue_item,
             add_channel,
+            watch_channel,
+            watch_vod,
             remove_channel,
             import_followed,
             refresh_live_statuses,
