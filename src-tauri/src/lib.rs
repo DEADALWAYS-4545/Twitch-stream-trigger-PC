@@ -291,6 +291,70 @@ async fn watch_vod(
 }
 
 #[tauri::command]
+async fn toggle_channel_enabled(
+    app: AppHandle,
+    mgr: State<'_, AppManager>,
+    id: String,
+) -> Result<(), String> {
+    {
+        let mut st = mgr.inner.lock().await;
+        if let Some(ch) = st.channels.iter_mut().find(|c| c.id == id) {
+            ch.enabled = !ch.enabled;
+            let state_label = if ch.enabled { "Enabled" } else { "Disabled" };
+            st.status_msg = format!("{state_label} {}.", ch.display_name);
+        }
+    }
+    mgr.persist().await;
+    mgr.emit_state(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn queue_channel(
+    app: AppHandle,
+    mgr: State<'_, AppManager>,
+    id: String,
+) -> Result<(), String> {
+    {
+        let mut st = mgr.inner.lock().await;
+        let Some(ch) = st.channels.iter().find(|c| c.id == id).cloned() else {
+            return Ok(());
+        };
+        if st
+            .live_queue
+            .iter()
+            .any(|q| q.broadcaster_id == ch.broadcaster_id)
+        {
+            st.status_msg = format!("{} is already in the queue.", ch.display_name);
+        } else {
+            let source_id = ch
+                .stream_id
+                .clone()
+                .unwrap_or_else(|| ch.broadcaster_id.clone());
+            let duration = ch
+                .duration_override_minutes
+                .unwrap_or(st.settings.default_duration_minutes);
+            st.undismiss_source(&source_id);
+            st.live_queue.push(QueueEntry {
+                id: next_id("cq"),
+                kind: StreamKind::Live,
+                broadcaster_id: ch.broadcaster_id,
+                broadcaster_name: ch.display_name.clone(),
+                broadcaster_login: ch.login_name.clone(),
+                title: ch.stream_title.unwrap_or_else(|| "Live Stream".into()),
+                url: format!("https://www.twitch.tv/{}", ch.login_name),
+                duration_minutes: duration,
+                source_id,
+            });
+            st.status_msg = format!("Added {} to queue.", ch.display_name);
+        }
+    }
+    mgr.persist().await;
+    mgr.emit_state(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
 async fn remove_channel(
     app: AppHandle,
     mgr: State<'_, AppManager>,
@@ -322,8 +386,142 @@ async fn load_channel_vods(
     app: AppHandle,
     mgr: State<'_, AppManager>,
     channel_id: String,
+    count: Option<u32>,
 ) -> Result<bool, String> {
-    Ok(mgr.load_channel_vods(&app, channel_id).await)
+    Ok(mgr
+        .load_channel_vods(&app, channel_id, count.unwrap_or(1))
+        .await)
+}
+
+#[tauri::command]
+async fn queue_stream_event(
+    app: AppHandle,
+    mgr: State<'_, AppManager>,
+    event_id: String,
+) -> Result<(), String> {
+    {
+        let mut st = mgr.inner.lock().await;
+        let Some(ev) = st.stream_events.iter().find(|e| e.id == event_id).cloned() else {
+            return Ok(());
+        };
+        let duration = st
+            .channels
+            .iter()
+            .find(|c| c.broadcaster_id == ev.broadcaster_id)
+            .and_then(|c| c.duration_override_minutes)
+            .unwrap_or(st.settings.default_duration_minutes);
+        let source_id = st
+            .channels
+            .iter()
+            .find(|c| c.broadcaster_id == ev.broadcaster_id)
+            .and_then(|c| c.stream_id.clone())
+            .unwrap_or_else(|| ev.broadcaster_id.clone());
+        st.undismiss_source(&source_id);
+        let already = st
+            .live_queue
+            .iter()
+            .any(|q| q.broadcaster_id == ev.broadcaster_id);
+        if already {
+            st.status_msg = format!("{} is already in the queue.", ev.broadcaster_name);
+        } else {
+            st.live_queue.push(QueueEntry {
+                id: next_id("evq"),
+                kind: StreamKind::Live,
+                broadcaster_id: ev.broadcaster_id,
+                broadcaster_name: ev.broadcaster_name.clone(),
+                broadcaster_login: ev.broadcaster_login.clone(),
+                title: ev.title,
+                url: format!("https://www.twitch.tv/{}", ev.broadcaster_login),
+                duration_minutes: duration,
+                source_id,
+            });
+            st.status_msg = format!("Added {} to queue.", ev.broadcaster_name);
+        }
+    }
+    mgr.persist().await;
+    mgr.emit_state(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn queue_all_last_24h(app: AppHandle, mgr: State<'_, AppManager>) -> Result<(), String> {
+    let added = {
+        let mut st = mgr.inner.lock().await;
+        let events = st.stream_events.clone();
+        let mut count = 0usize;
+        for ev in events {
+            let already = st
+                .live_queue
+                .iter()
+                .any(|q| q.broadcaster_id == ev.broadcaster_id);
+            if already {
+                continue;
+            }
+            let duration = st
+                .channels
+                .iter()
+                .find(|c| c.broadcaster_id == ev.broadcaster_id)
+                .and_then(|c| c.duration_override_minutes)
+                .unwrap_or(st.settings.default_duration_minutes);
+            let source_id = st
+                .channels
+                .iter()
+                .find(|c| c.broadcaster_id == ev.broadcaster_id)
+                .and_then(|c| c.stream_id.clone())
+                .unwrap_or_else(|| ev.broadcaster_id.clone());
+            st.undismiss_source(&source_id);
+            st.live_queue.push(QueueEntry {
+                id: next_id("evq"),
+                kind: StreamKind::Live,
+                broadcaster_id: ev.broadcaster_id,
+                broadcaster_name: ev.broadcaster_name,
+                broadcaster_login: ev.broadcaster_login.clone(),
+                title: ev.title,
+                url: format!("https://www.twitch.tv/{}", ev.broadcaster_login),
+                duration_minutes: duration,
+                source_id,
+            });
+            count += 1;
+        }
+        st.status_msg = if count > 0 {
+            format!("Added {count} stream(s) from Last 24h to queue.")
+        } else {
+            "All Last 24h streams are already in the queue.".into()
+        };
+        count
+    };
+    let _ = added;
+    mgr.persist().await;
+    mgr.emit_state(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn collect_missed_vods_24h(
+    app: AppHandle,
+    mgr: State<'_, AppManager>,
+) -> Result<(), String> {
+    mgr.collect_missed_vods_24h(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn remove_vod_item(
+    app: AppHandle,
+    mgr: State<'_, AppManager>,
+    id: String,
+) -> Result<(), String> {
+    {
+        let mut st = mgr.inner.lock().await;
+        if let Some(pos) = st.vod_queue.iter().position(|x| x.id == id) {
+            let removed = st.vod_queue.remove(pos);
+            st.dismiss_source(&removed.source_id);
+            st.status_msg = format!("Removed '{}' from VOD Watch List.", removed.title);
+        }
+    }
+    mgr.persist().await;
+    mgr.emit_state(&app).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -542,10 +740,16 @@ pub fn run() {
             add_channel,
             watch_channel,
             watch_vod,
+            toggle_channel_enabled,
+            queue_channel,
             remove_channel,
             import_followed,
             refresh_live_statuses,
             load_channel_vods,
+            queue_stream_event,
+            queue_all_last_24h,
+            collect_missed_vods_24h,
+            remove_vod_item,
             queue_vod,
             save_bookmark,
             remove_saved_stream,

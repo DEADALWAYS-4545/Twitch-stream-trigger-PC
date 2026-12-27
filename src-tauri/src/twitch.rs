@@ -525,6 +525,36 @@ pub async fn fetch_live_streams_by_ids(
     Ok(map)
 }
 
+/// Parses a Twitch RFC 3339 timestamp like "2026-12-27T14:30:00Z" into Unix epoch seconds.
+pub fn parse_rfc3339_to_epoch_secs(ts: &str) -> Option<u64> {
+    let s = ts.trim().strip_suffix('Z')?;
+    let (date, time) = s.split_once('T')?;
+    let mut dp = date.split('-');
+    let y: i64 = dp.next()?.parse().ok()?;
+    let m: u32 = dp.next()?.parse().ok()?;
+    let d: u32 = dp.next()?.parse().ok()?;
+    let time_core = time.split('.').next()?;
+    let mut tp = time_core.split(':');
+    let hh: u64 = tp.next()?.parse().ok()?;
+    let mm: u64 = tp.next()?.parse().ok()?;
+    let ss: u64 = tp.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse algorithm (days since 1970-01-01)
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + (doe as i64) - 719468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
 pub async fn fetch_recent_vods(
     client: &Client,
     client_id: &str,
@@ -532,9 +562,11 @@ pub async fn fetch_recent_vods(
     broadcaster_id: &str,
     broadcaster_name: &str,
     broadcaster_login: &str,
+    count: u32,
 ) -> Result<Vec<VodItem>, String> {
+    let first = count.clamp(1, 100);
     let url = format!(
-        "https://api.twitch.tv/helix/videos?user_id={}&type=archive&first=5",
+        "https://api.twitch.tv/helix/videos?user_id={}&type=archive&first={first}",
         url_encode(broadcaster_id)
     );
     let (status, body) = helix_get(client, &url, client_id, access_token).await?;

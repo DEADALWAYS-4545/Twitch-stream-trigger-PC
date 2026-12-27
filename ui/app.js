@@ -10,6 +10,7 @@
   let prevViewerOpen = false;
   let lastStatusMsg = "";
   let channelInputDraft = "";
+  let vodCountDraft = 1;
   let clientIdDraft = "";
   let redirectUriDraft = "http://localhost:17563/callback";
   let githubRepoDraft = "DEADALWAYS-4545/Twitch-stream-trigger-PC";
@@ -150,7 +151,7 @@
       return;
     }
     layer.innerHTML = `
-      <div class="notif-center" id="notif-center">
+      <div class="notif-center ${activeTab === "player" ? "on-player" : ""}" id="notif-center">
         <div class="notif-header">
           <span>Notifications (${notifications.length})</span>
           <div class="row nowrap" style="gap:4px;">
@@ -376,6 +377,29 @@
     `;
 
     const dismissedSet = new Set(s.dismissedSourceIds || []);
+    const latestVodCard = s.vods.length === 0 ? "" : `
+      <div class="card">
+        <h3>Latest VODs (${s.vods.length})</h3>
+        <div class="list">
+          ${s.vods.map((v) => `
+            <div class="list-item">
+              <div class="col gap2">
+                <div class="row">
+                  <span class="list-title ellipsis">${esc(v.title)}</span>
+                  ${dismissedSet.has(v.id) ? `<span class="badge warn">Skipped</span>` : ""}
+                </div>
+                <span class="muted">${esc(v.broadcasterName)} · ${esc(v.duration)}</span>
+              </div>
+              <div class="row nowrap">
+                <button class="btn sm" data-action="watch-vod" data-id="${esc(v.id)}">Watch</button>
+                <button class="btn secondary sm" data-action="queue-vod" data-id="${esc(v.id)}">+ Watch List</button>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      </div>
+    `;
+
     const vodWatchList = `
       <div class="card">
         <div class="row between">
@@ -398,6 +422,7 @@
                   <div class="row nowrap">
                     <button class="btn sm" data-action="launch-item" data-source="vod" data-id="${esc(item.id)}">Watch</button>
                     <button class="btn secondary sm" data-action="skip-vod" data-id="${esc(item.id)}">Skip</button>
+                    <button class="btn ghost sm" data-action="remove-vod" data-id="${esc(item.id)}">Remove</button>
                   </div>
                 </div>
               `).join("")}
@@ -405,104 +430,139 @@
       </div>
     `;
 
-    return updateBanner + nowPlaying + upNext + vodWatchList;
+    return `${updateBanner}${nowPlaying}<div class="home-grid">${upNext}${vodWatchList}</div><div class="mt12">${latestVodCard}</div>`;
   }
 
-  function renderChannels(s) {
-    const channelRows = s.channels.length === 0
-      ? `<div class="empty">No channels yet. Add one above or click Import Follows.</div>`
-      : s.channels.map((ch) => `
-          <div class="list-item">
-            <div class="col gap2">
-              <div class="row">
-                <span class="list-title">${esc(ch.displayName)}</span>
-                <span class="badge ${ch.liveStatus === "Live" ? "live" : ""}">${esc(ch.liveStatus)}</span>
-              </div>
-              <span class="muted ellipsis" title="${esc(ch.streamTitle || `@${ch.loginName}`)}">${esc(ch.streamTitle || `@${ch.loginName}`)}</span>
-            </div>
-            <div class="row nowrap">
-              <button class="btn secondary sm" data-action="load-vods" data-id="${esc(ch.id)}">VODs</button>
-              ${ch.liveStatus === "Live" ? `<button class="btn sm" data-action="watch-channel" data-id="${esc(ch.id)}">Watch</button>` : ""}
-              <button class="btn ghost sm" data-action="remove-channel" data-id="${esc(ch.id)}">Remove</button>
-            </div>
-          </div>
-        `).join("");
-
-    const dismissedSet = new Set(s.dismissedSourceIds || []);
-    const vodsSection = s.vods.length === 0 ? "" : `
-      <div class="card">
-        <h3>Recent VODs</h3>
-        <div class="list">
-          ${s.vods.map((v) => `
-            <div class="list-item">
-              <div class="col gap2">
-                <div class="row">
-                  <span class="list-title ellipsis">${esc(v.title)}</span>
-                  ${dismissedSet.has(v.id) ? `<span class="badge warn">Skipped</span>` : ""}
-                </div>
-                <span class="muted">${esc(v.broadcasterName)} · ${esc(v.duration)}</span>
-              </div>
-              <div class="row nowrap">
-                <button class="btn sm" data-action="watch-vod" data-id="${esc(v.id)}">Watch</button>
-                <button class="btn secondary sm" data-action="queue-vod" data-id="${esc(v.id)}">+ Watch List</button>
-              </div>
-            </div>
-          `).join("")}
-        </div>
-      </div>
-    `;
-
-    const savedSection = s.savedStreams.length === 0 ? "" : `
-      <div class="card">
-        <h3>Saved (${s.savedStreams.length})</h3>
-        <div class="list">
-          ${s.savedStreams.map((b) => `
-            <div class="list-item">
-              <div class="col gap2">
-                <div class="row">
-                  <span class="list-title">${esc(b.broadcasterName)}</span>
-                  <span class="badge">${esc(b.kind)}</span>
-                </div>
-                <span class="muted ellipsis">${esc(b.title)}</span>
-              </div>
-              <div class="row nowrap">
-                <button class="btn sm" data-action="open-saved" data-id="${esc(b.id)}">Watch</button>
-                <button class="btn ghost sm" data-action="remove-saved" data-id="${esc(b.id)}">Remove</button>
-              </div>
-            </div>
-          `).join("")}
-        </div>
-      </div>
-    `;
-
+  function renderLive(s) {
+    const liveChannels = s.channels.filter((c) => c.liveStatus === "Live");
     const refreshBtn = checkingLive
-      ? `<button class="btn secondary loading" disabled><span class="spinner"></span> Checking…</button>`
-      : `<button class="btn secondary" data-action="refresh-status">Refresh</button>`;
+      ? `<button class="btn secondary sm loading" disabled><span class="spinner"></span> Checking…</button>`
+      : `<button class="btn secondary sm" data-action="refresh-status">Refresh</button>`;
 
-    const importBtn = importingFollows
-      ? `<button class="btn secondary loading" disabled><span class="spinner"></span> Importing…</button>`
-      : `<button class="btn secondary" data-action="import-followed">Import Follows</button>`;
+    const body = liveChannels.length === 0
+      ? `<div class="empty">Nobody is live right now. Turn on Auto-watch or click Refresh.</div>`
+      : `<div class="grid-2">
+          ${liveChannels.map((ch) => `
+            <div class="ch-card is-live">
+              <div class="ch-info">
+                <div class="ch-name"><span class="live-dot"></span><span class="ellipsis">${esc(ch.displayName)}</span></div>
+                <div class="ch-sub" title="${esc(ch.streamTitle || "")}">${esc(ch.streamTitle || "Live Stream")}</div>
+              </div>
+              <div class="ch-actions">
+                <button class="btn xs" data-action="watch-channel" data-id="${esc(ch.id)}">Watch</button>
+                <button class="btn secondary xs" data-action="queue-channel" data-id="${esc(ch.id)}">+ Queue</button>
+              </div>
+            </div>
+          `).join("")}
+        </div>`;
 
     return `
       <div class="card">
-        <h3>Add a Channel</h3>
-        <div class="row">
-          <input id="channel-input" class="grow" type="text" placeholder="Channel name or twitch.tv/..." value="${esc(channelInputDraft)}" />
-          <button class="btn" data-action="add-channel">Add</button>
-          ${importBtn}
+        <div class="section-head">
+          <div class="row">
+            <span class="live-dot"></span>
+            <h3>Currently Live (${liveChannels.length})</h3>
+          </div>
           ${refreshBtn}
         </div>
+        ${body}
       </div>
+    `;
+  }
+
+  function renderChannelCard(ch, isDisabled) {
+    const isLive = ch.liveStatus === "Live";
+    return `
+      <div class="ch-card ${isLive ? "is-live" : ""} ${isDisabled ? "is-disabled" : ""}">
+        <div class="ch-info">
+          <div class="ch-name">
+            <span class="${isLive ? "live-dot" : "off-dot"}"></span>
+            <span class="ellipsis">${esc(ch.displayName)}</span>
+          </div>
+          <div class="ch-sub" title="${esc(ch.streamTitle || `@${ch.loginName}`)}">${esc(ch.streamTitle || `@${ch.loginName}`)}</div>
+        </div>
+        <div class="ch-actions">
+          ${isLive ? `<button class="btn xs" data-action="watch-channel" data-id="${esc(ch.id)}">Watch</button>` : ""}
+          <button class="btn secondary xs" data-action="load-vods" data-id="${esc(ch.id)}" title="Fetch latest ${vodCountDraft} VOD(s) to Home">VODs</button>
+          <button class="btn secondary xs" data-action="toggle-channel" data-id="${esc(ch.id)}">${isDisabled ? "Enable" : "Disable"}</button>
+          <button class="btn ghost xs" data-action="remove-channel" data-id="${esc(ch.id)}" title="Remove">✕</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderChannels(s) {
+    const activeChannels = s.channels.filter((c) => c.enabled);
+    const disabledChannels = s.channels.filter((c) => !c.enabled);
+
+    const refreshBtn = checkingLive
+      ? `<button class="btn secondary sm loading" disabled><span class="spinner"></span> Checking…</button>`
+      : `<button class="btn secondary sm" data-action="refresh-status">Refresh</button>`;
+
+    const importBtn = importingFollows
+      ? `<button class="btn secondary sm loading" disabled><span class="spinner"></span> Importing…</button>`
+      : `<button class="btn secondary sm" data-action="import-followed">Import Follows</button>`;
+
+    const activeSection = `
       <div class="card">
-        <h3>Your Channels (${s.channels.length})</h3>
-        <div class="list">${channelRows}</div>
+        <div class="section-head">
+          <h3>Active Channels (${activeChannels.length})</h3>
+          <div class="row nowrap">
+            <span class="muted">VOD count:</span>
+            <input id="vod-count-input" type="number" min="1" max="100" value="${esc(vodCountDraft)}" title="Number of VODs to fetch (1-100)" />
+            ${refreshBtn}
+          </div>
+        </div>
+        ${activeChannels.length === 0
+          ? `<div class="empty">No active channels yet. Add one above or enable an imported channel below.</div>`
+          : `<div class="grid-2">${activeChannels.map((c) => renderChannelCard(c, false)).join("")}</div>`}
       </div>
-      ${vodsSection}
+    `;
+
+    const disabledSection = disabledChannels.length === 0 ? "" : `
+      <details id="disabled-channels" open>
+        <summary>Imported / Disabled (${disabledChannels.length})</summary>
+        <div class="grid-2 mt12">
+          ${disabledChannels.map((c) => renderChannelCard(c, true)).join("")}
+        </div>
+      </details>
+    `;
+
+    const savedSection = s.savedStreams.length === 0 ? "" : `
+      <details id="saved-streams">
+        <summary>Saved (${s.savedStreams.length})</summary>
+        <div class="grid-2 mt12">
+          ${s.savedStreams.map((b) => `
+            <div class="ch-card">
+              <div class="ch-info">
+                <div class="ch-name"><span class="ellipsis">${esc(b.broadcasterName)}</span> <span class="badge">${esc(b.kind)}</span></div>
+                <div class="ch-sub">${esc(b.title)}</div>
+              </div>
+              <div class="ch-actions">
+                <button class="btn xs" data-action="open-saved" data-id="${esc(b.id)}">Watch</button>
+                <button class="btn ghost xs" data-action="remove-saved" data-id="${esc(b.id)}">✕</button>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      </details>
+    `;
+
+    return `
+      <div class="card">
+        <div class="row">
+          <input id="channel-input" class="grow" type="text" placeholder="Add channel name or twitch.tv/..." value="${esc(channelInputDraft)}" />
+          <button class="btn sm" data-action="add-channel">Add</button>
+          ${importBtn}
+        </div>
+      </div>
+      ${activeSection}
+      ${disabledSection}
       ${savedSection}
     `;
   }
 
-  function renderHistory(s) {
+  function renderLast24h(s) {
     const events = s.streamEvents || [];
     const evCounts = {
       all: events.length,
@@ -520,15 +580,24 @@
       <button class="chip ${eventFilter === c.key ? "active" : ""}" data-event-filter="${c.key}">${c.label}</button>
     `).join("");
 
-    const eventsCard = `
+    return `
       <div class="card">
         <div class="row between">
-          <h3>Last 24 Hours — Streams Started & Ended</h3>
-          <span class="muted">${filteredEvents.length} shown</span>
+          <h3>Last 24 Hours — Streams</h3>
+          <div class="row nowrap">
+            <button class="btn secondary sm" data-action="catch-up-24h">Collect Missed VODs</button>
+            ${events.length > 0 ? `<button class="btn sm" data-action="queue-all-24h">Add All to Queue</button>` : ""}
+          </div>
         </div>
-        <div class="chips mt8">${evChips}</div>
+        <div class="row between mt8">
+          <div class="chips">${evChips}</div>
+          <label class="check muted">
+            <input type="checkbox" id="opt-auto-collect-vods" ${s.settings.autoCollectMissedVods !== false ? "checked" : ""} />
+            Auto-collect on open
+          </label>
+        </div>
         ${filteredEvents.length === 0
-          ? `<div class="empty mt12">No stream start/end events recorded in the last 24 hours.</div>`
+          ? `<div class="empty mt12">No streams started or ended in the last 24 hours. Click "Collect Missed VODs" to scan channels while the app was off.</div>`
           : `<div class="list mt12">
               ${filteredEvents.map((e) => `
                 <div class="list-item">
@@ -536,18 +605,21 @@
                     <div class="row">
                       <span class="list-title">${esc(e.broadcasterName)}</span>
                       <span class="badge ${e.eventType === "Started" ? "live" : "info"}">${esc(e.eventType)}</span>
+                      <span class="muted" title="${esc(fmtDateTime(e.at))}">${fmtRelative(e.at)}</span>
                     </div>
                     <span class="muted ellipsis">${esc(e.title)}</span>
                   </div>
                   <div class="row nowrap">
-                    <span class="muted" title="${esc(fmtDateTime(e.at))}">${fmtRelative(e.at)}</span>
+                    <button class="btn sm" data-action="queue-event" data-id="${esc(e.id)}">+ Queue</button>
                   </div>
                 </div>
               `).join("")}
             </div>`}
       </div>
     `;
+  }
 
+  function renderHistory(s) {
     const items = s.history.map((h) => ({ ...h, meta: classifyHistory(h.reason) }));
     const counts = {
       all: items.length,
@@ -572,7 +644,7 @@
       <button class="chip ${historyFilter === c.key ? "active" : ""}" data-history-filter="${c.key}">${c.label}</button>
     `).join("");
 
-    const actionsCard = `
+    return `
       <div class="card">
         <div class="row between">
           <h3>Playback History</h3>
@@ -600,8 +672,6 @@
             </div>`}
       </div>
     `;
-
-    return eventsCard + actionsCard;
   }
 
   function renderSettings(s) {
@@ -736,7 +806,9 @@
     } else {
       let body = "";
       if (activeTab === "home") body = renderHome(snap);
+      else if (activeTab === "live") body = renderLive(snap);
       else if (activeTab === "channels") body = renderChannels(snap);
+      else if (activeTab === "last24h") body = renderLast24h(snap);
       else if (activeTab === "history") body = renderHistory(snap);
       else body = renderSettings(snap);
       mainHtml = `<main class="content" id="main-scroll">${body}</main>`;
@@ -764,6 +836,7 @@
       </button>
     `;
 
+    const liveCount = snap.channels.filter((c) => c.liveStatus === "Live").length;
     root.innerHTML = `
       <header class="topbar">
         <div class="brand">
@@ -772,9 +845,11 @@
         </div>
         <nav class="tabs">
           <button class="tab ${activeTab === "home" ? "active" : ""}" data-tab="home">Home</button>
+          <button class="tab ${activeTab === "live" ? "active" : ""}" data-tab="live">Live ${liveCount > 0 ? `<span class="tab-count">${liveCount}</span>` : ""}</button>
           ${snap.viewerOpen ? `<button class="tab ${activeTab === "player" ? "active" : ""}" data-tab="player">Player</button>` : ""}
           ${snap.loginOpen ? `<button class="tab ${activeTab === "login" ? "active" : ""}" data-tab="login">Sign In</button>` : ""}
           <button class="tab ${activeTab === "channels" ? "active" : ""}" data-tab="channels">Channels</button>
+          <button class="tab ${activeTab === "last24h" ? "active" : ""}" data-tab="last24h">24h</button>
           <button class="tab ${activeTab === "history" ? "active" : ""}" data-tab="history">History</button>
           <button class="tab ${activeTab === "settings" ? "active" : ""}" data-tab="settings">Settings</button>
         </nav>
@@ -847,6 +922,18 @@
     }
     if (action === "skip-vod") {
       safeInvoke("skip_vod_item", { id: btn.dataset.id });
+      return;
+    }
+    if (action === "remove-vod") {
+      safeInvoke("remove_vod_item", { id: btn.dataset.id });
+      return;
+    }
+    if (action === "queue-all-24h") {
+      safeInvoke("queue_all_last_24h");
+      return;
+    }
+    if (action === "catch-up-24h") {
+      safeInvoke("collect_missed_vods_24h");
       return;
     }
     if (action === "clear-dismissed") {
@@ -927,9 +1014,12 @@
       checkingLive = false;
       preserveAndRender();
     } else if (action === "watch-channel") safeInvoke("watch_channel", { id: btn.dataset.id });
+    else if (action === "queue-channel") safeInvoke("queue_channel", { id: btn.dataset.id });
+    else if (action === "toggle-channel") safeInvoke("toggle_channel_enabled", { id: btn.dataset.id });
     else if (action === "watch-vod") safeInvoke("watch_vod", { vodId: btn.dataset.id });
     else if (action === "remove-channel") safeInvoke("remove_channel", { id: btn.dataset.id });
-    else if (action === "load-vods") await invoke("load_channel_vods", { channelId: btn.dataset.id });
+    else if (action === "load-vods") await invoke("load_channel_vods", { channelId: btn.dataset.id, count: Math.max(1, Math.min(100, Number(vodCountDraft) || 1)) });
+    else if (action === "queue-event") safeInvoke("queue_stream_event", { eventId: btn.dataset.id });
     else if (action === "save-channel") {
       const ch = snap.channels.find((c) => c.id === btn.dataset.id);
       if (ch) {
@@ -984,6 +1074,7 @@
   document.addEventListener("input", (ev) => {
     const id = ev.target.id;
     if (id === "channel-input") channelInputDraft = ev.target.value;
+    else if (id === "vod-count-input") vodCountDraft = Math.max(1, Math.min(100, Number(ev.target.value) || 1));
     else if (id === "dash-client-id" || id === "settings-client-id") {
       clientIdDraft = ev.target.value;
       saveSettingsPatch({ twitchClientId: clientIdDraft });
@@ -1006,6 +1097,7 @@
     else if (id === "opt-auto-vod") saveSettingsPatch({ autoPlayCatchUpVods: ev.target.checked });
     else if (id === "opt-destroy-idle") saveSettingsPatch({ destroyViewerWhenIdle: ev.target.checked });
     else if (id === "opt-close-to-tray") saveSettingsPatch({ closeToTray: ev.target.checked });
+    else if (id === "opt-auto-collect-vods") saveSettingsPatch({ autoCollectMissedVods: ev.target.checked });
     else if (id === "opt-beta") saveSettingsPatch({ betaChannel: ev.target.checked });
     else if (id === "opt-duration") saveSettingsPatch({ defaultDurationMinutes: Number(ev.target.value) || 15 });
     else if (id === "opt-poll") saveSettingsPatch({ pollingIntervalSeconds: Number(ev.target.value) || 60 });

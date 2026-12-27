@@ -8,8 +8,8 @@ use crate::store::{clear_persisted, load_persisted, save_persisted};
 use crate::twitch::{
     build_implicit_auth_url, extract_login, fetch_followed_channels, fetch_live_streams_by_ids,
     fetch_recent_vods, fetch_user_by_login, is_allowed_twitch_url, parse_oauth_redirect,
-    poll_device_token, refresh_tokens, request_device_code, validate_and_fetch_account,
-    validate_token_full, DevicePollResult, RedirectOutcome,
+    parse_rfc3339_to_epoch_secs, poll_device_token, refresh_tokens, request_device_code,
+    validate_and_fetch_account, validate_token_full, DevicePollResult, RedirectOutcome,
 };
 use crate::updater::{check_github_release, download_and_launch_update, DEFAULT_GITHUB_REPO};
 use reqwest::Client;
@@ -1021,10 +1021,14 @@ h2{margin:0 0 8px}p{color:#9a9aa8;font-size:14px;margin:0}</style></head>
                 let added: Vec<MonitoredChannel> = followed
                     .into_iter()
                     .filter(|c| !existing.contains(&c.broadcaster_id))
+                    .map(|mut c| {
+                        c.enabled = false;
+                        c
+                    })
                     .collect();
                 let count = added.len();
                 st.channels.extend(added);
-                st.status_msg = format!("Imported {count} followed channel(s).");
+                st.status_msg = format!("Imported {count} followed channel(s) below (disabled).");
                 drop(st);
                 self.persist().await;
             }
@@ -1036,7 +1040,7 @@ h2{margin:0 0 8px}p{color:#9a9aa8;font-size:14px;margin:0}</style></head>
         self.emit_state(app).await;
     }
 
-    pub async fn load_channel_vods(&self, app: &AppHandle, channel_id: String) -> bool {
+    pub async fn load_channel_vods(&self, app: &AppHandle, channel_id: String, count: u32) -> bool {
         let (client_id, access_token, ch) = {
             let mut st = self.inner.lock().await;
             let Some(ref tokens) = st.tokens else {
@@ -1050,6 +1054,7 @@ h2{margin:0 0 8px}p{color:#9a9aa8;font-size:14px;margin:0}</style></head>
             };
             (st.settings.twitch_client_id.trim().to_string(), tokens.access_token.clone(), ch)
         };
+        let requested = count.clamp(1, 100);
         match fetch_recent_vods(
             &self.http,
             &client_id,
@@ -1057,13 +1062,25 @@ h2{margin:0 0 8px}p{color:#9a9aa8;font-size:14px;margin:0}</style></head>
             &ch.broadcaster_id,
             &ch.display_name,
             &ch.login_name,
+            requested,
         )
         .await
         {
             Ok(list) => {
                 let mut st = self.inner.lock().await;
-                st.status_msg = format!("Loaded {} recent VOD(s) for {}.", list.len(), ch.display_name);
-                st.vods = list;
+                if list.is_empty() {
+                    st.status_msg = format!("No VODs found for {}.", ch.display_name);
+                } else {
+                    let fetched_count = list.len();
+                    for v in list.into_iter().rev() {
+                        st.vods.retain(|existing| existing.id != v.id);
+                        st.vods.insert(0, v);
+                    }
+                    st.status_msg = format!(
+                        "Added {fetched_count} VOD(s) for {} to Home.",
+                        ch.display_name
+                    );
+                }
                 drop(st);
                 self.emit_state(app).await;
                 true
@@ -1224,9 +1241,107 @@ h2{margin:0 0 8px}p{color:#9a9aa8;font-size:14px;margin:0}</style></head>
         self.emit_state(app).await;
     }
 
+    pub async fn collect_missed_vods_24h(&self, app: &AppHandle) {
+        let Some((client_id, access_token)) = self.ensure_fresh_token().await else {
+            let mut st = self.inner.lock().await;
+            st.status_msg = "Connect Twitch first.".into();
+            drop(st);
+            self.emit_state(app).await;
+            return;
+        };
+        let enabled_channels: Vec<MonitoredChannel> = {
+            let st = self.inner.lock().await;
+            st.channels.iter().filter(|c| c.enabled).cloned().collect()
+        };
+        if enabled_channels.is_empty() {
+            return;
+        }
+        let now_s = now_epoch_secs();
+        let cutoff_s = now_s.saturating_sub(24 * 60 * 60);
+        let mut added_count = 0usize;
+
+        for ch in enabled_channels {
+            let Ok(list) = fetch_recent_vods(
+                &self.http,
+                &client_id,
+                &access_token,
+                &ch.broadcaster_id,
+                &ch.display_name,
+                &ch.login_name,
+                1,
+            )
+            .await
+            else {
+                continue;
+            };
+            let Some(v) = list.into_iter().next() else {
+                continue;
+            };
+            let created_s = parse_rfc3339_to_epoch_secs(&v.created_at).unwrap_or(0);
+            if created_s < cutoff_s {
+                continue;
+            }
+            let created_ms = created_s.saturating_mul(1000);
+            let mut st = self.inner.lock().await;
+            // Record in Last 24h events if not already present for this broadcaster within ~5 min
+            let has_ev = st.stream_events.iter().any(|e| {
+                e.broadcaster_id == ch.broadcaster_id
+                    && e.event_type == StreamEventType::Started
+                    && e.at.abs_diff(created_ms) < 300_000
+            });
+            if !has_ev {
+                st.record_stream_event(
+                    &ch.broadcaster_id,
+                    &ch.display_name,
+                    &ch.login_name,
+                    &v.title,
+                    StreamEventType::Started,
+                    created_ms,
+                );
+            }
+            // Add to VOD watch list unless already queued or previously skipped/watched
+            let already_queued = st.vod_queue.iter().any(|q| q.source_id == v.id);
+            if !already_queued && !st.is_dismissed(&v.id) {
+                let dur = ch
+                    .duration_override_minutes
+                    .unwrap_or(st.settings.default_duration_minutes);
+                st.vod_queue.push(QueueEntry {
+                    id: next_id("vq"),
+                    kind: StreamKind::Vod,
+                    broadcaster_id: v.broadcaster_id,
+                    broadcaster_name: v.broadcaster_name,
+                    broadcaster_login: v.broadcaster_login,
+                    title: v.title,
+                    url: v.url,
+                    duration_minutes: dur,
+                    source_id: v.id,
+                });
+                added_count += 1;
+            }
+        }
+
+        {
+            let mut st = self.inner.lock().await;
+            st.status_msg = if added_count > 0 {
+                format!("Added {added_count} missed VOD(s) from the last 24h to VOD Watch List.")
+            } else {
+                "Checked last 24h — no new missed VODs.".into()
+            };
+        }
+        self.persist().await;
+        self.emit_state(app).await;
+    }
+
     pub fn spawn_background_loop(self, app: AppHandle) {
         tauri::async_runtime::spawn(async move {
             self.validate_saved_tokens(&app).await;
+            let should_collect = {
+                let st = self.inner.lock().await;
+                st.settings.auto_collect_missed_vods && st.tokens.is_some()
+            };
+            if should_collect {
+                self.collect_missed_vods_24h(&app).await;
+            }
             let mut tick_count: u64 = 0;
             let mut last_viewer_open = app.get_webview(VIEWER_WINDOW_LABEL).is_some();
             let mut last_login_open = app.get_webview(LOGIN_WINDOW_LABEL).is_some();

@@ -172,6 +172,8 @@ pub struct AppSettings {
     pub destroy_viewer_when_idle: bool,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub auto_collect_missed_vods: bool,
     #[serde(default = "default_github_repo")]
     pub github_repo: String,
     #[serde(default)]
@@ -209,6 +211,7 @@ impl Default for AppSettings {
             auto_play_catch_up_vods: false,
             destroy_viewer_when_idle: true,
             close_to_tray: true,
+            auto_collect_missed_vods: true,
             github_repo: default_github_repo(),
             github_token: String::new(),
             beta_channel: false,
