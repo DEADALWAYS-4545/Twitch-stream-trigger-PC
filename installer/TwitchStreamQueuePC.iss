@@ -10,6 +10,15 @@
 #ifndef OutputDirPath
   #define OutputDirPath "..\dist"
 #endif
+#ifndef ArchSuffix
+  #define ArchSuffix ""
+#endif
+#ifndef ArchAllowed
+  #define ArchAllowed "x64compatible"
+#endif
+#ifndef ArchInstall64
+  #define ArchInstall64 "x64compatible"
+#endif
 
 [Setup]
 AppId={{8F4C2A91-6D3B-4E7A-9B1C-5E2A7F8D3C40}
@@ -29,7 +38,7 @@ UsePreviousTasks=yes
 CloseApplications=yes
 RestartApplications=no
 OutputDir={#OutputDirPath}
-OutputBaseFilename=TwitchStreamQueuePC-Setup-{#AppVersion}
+OutputBaseFilename=TwitchStreamQueuePC-Setup-{#AppVersion}{#ArchSuffix}
 SetupIconFile=..\src-tauri\icons\icon.ico
 UninstallDisplayIcon={app}\twitch-stream-queue-pc.exe
 Compression=lzma2/max
@@ -37,8 +46,8 @@ SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed={#ArchAllowed}
+ArchitecturesInstallIn64BitMode={#ArchInstall64}
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -50,8 +59,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "twitch-stream-queue-pc.exe"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\Twitch Stream Queue PC"; Filename: "{app}\twitch-stream-queue-pc.exe"
-Name: "{autodesktop}\Twitch Stream Queue PC"; Filename: "{app}\twitch-stream-queue-pc.exe"; Tasks: desktopicon
+Name: "{group}\Twitch Stream Queue PC"; Filename: "{app}\twitch-stream-queue-pc.exe"; IconFilename: "{app}\twitch-stream-queue-pc.exe"
+Name: "{autodesktop}\Twitch Stream Queue PC"; Filename: "{app}\twitch-stream-queue-pc.exe"; IconFilename: "{app}\twitch-stream-queue-pc.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\twitch-stream-queue-pc.exe"; Flags: nowait runasoriginaluser; Check: IsAppUpdate

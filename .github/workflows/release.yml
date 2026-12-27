@@ -1,4 +1,4 @@
-name: Windows Release
+name: Multi-Platform Release
 
 on:
   push:
@@ -25,15 +25,16 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
-  build-windows:
+  meta:
     if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release v') || startsWith(github.ref, 'refs/tags/v')
-    runs-on: windows-latest
-
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      channel: ${{ steps.meta.outputs.channel }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      make_latest: ${{ steps.meta.outputs.make_latest }}
     steps:
       - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-
       - name: Compute version and channel
         id: meta
         shell: pwsh
@@ -58,46 +59,127 @@ jobs:
           "prerelease=$($channel -eq 'beta')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "make_latest=$($channel -eq 'stable')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
+  build-windows-x64:
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - name: Run Rust unit tests
         env:
           CARGO_TARGET_DIR: src-tauri/target
         run: cargo test
-
-      - name: Build release executable
+      - name: Build Windows x64 binary
         env:
           CARGO_TARGET_DIR: src-tauri/target
-        run: cargo build --release
-
+        run: cargo build --release --target x86_64-pc-windows-msvc
       - name: Install Inno Setup 6
         shell: pwsh
         run: |
           if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
             choco install innosetup --no-progress -y
           }
+      - name: Build Windows x64 Installer
+        shell: pwsh
+        run: .\scripts\build-installer.ps1 -Version "${{ needs.meta.outputs.version }}" -Arch x64 -SkipBuild
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/*
 
-      - name: Build Windows Installer & SHA256
+  build-windows-arm64:
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+      - name: Build Windows ARM64 binary
+        env:
+          CARGO_TARGET_DIR: src-tauri/target
+        run: cargo build --release --target aarch64-pc-windows-msvc
+      - name: Install Inno Setup 6
         shell: pwsh
         run: |
-          $ver = "${{ steps.meta.outputs.version }}"
-          .\scripts\build-installer.ps1 -Version $ver -SkipBuild
-          $hash = (Get-Content "dist/TwitchStreamQueuePC-Setup-$ver.exe.sha256" -Raw).Split(' ')[0].Trim()
-          @"
-          ### Twitch Stream Queue PC v$ver (${{ steps.meta.outputs.channel }})
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+      - name: Build Windows ARM64 Installer
+        shell: pwsh
+        run: .\scripts\build-installer.ps1 -Version "${{ needs.meta.outputs.version }}" -Arch arm64 -SkipBuild
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-arm64
+          path: dist/*
 
-          SHA256: $hash
+  build-linux:
+    needs: meta
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux WebKitGTK dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev
+      - name: Install tauri-cli
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Build Linux bundles (.deb & .AppImage)
+        working-directory: src-tauri
+        run: cargo tauri build --bundles deb,appimage
+      - name: Collect Linux artifacts
+        shell: bash
+        run: |
+          mkdir -p dist-linux
+          cp src-tauri/target/release/bundle/deb/*.deb dist-linux/ 2>/dev/null || true
+          cp src-tauri/target/release/bundle/appimage/*.AppImage dist-linux/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: dist-linux/*
 
-          Download ``TwitchStreamQueuePC-Setup-$ver.exe`` or use **Settings -> Updates & Data -> Check Updates -> Update & Restart** inside the app.
-          "@ | Out-File "dist/release_notes.md" -Encoding utf8
-
+  publish-release:
+    needs: [meta, build-windows-x64, build-windows-arm64, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Prepare release notes
+        shell: bash
+        run: |
+          ver="${{ needs.meta.outputs.version }}"
+          sha_x64=$(cut -d' ' -f1 "release-assets/TwitchStreamQueuePC-Setup-${ver}.exe.sha256" 2>/dev/null || echo "")
+          {
+            echo "### Twitch Stream Queue PC v${ver} (${{ needs.meta.outputs.channel }})"
+            echo ""
+            if [ -n "$sha_x64" ]; then
+              echo "SHA256: ${sha_x64}"
+              echo ""
+            fi
+            echo "**Downloads:**"
+            echo "- **Windows x64:** \`TwitchStreamQueuePC-Setup-${ver}.exe\`"
+            echo "- **Windows ARM64:** \`TwitchStreamQueuePC-Setup-${ver}-arm64.exe\`"
+            echo "- **Linux x64:** \`.deb\` and \`.AppImage\`"
+          } > release_notes.md
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: "v${{ steps.meta.outputs.version }}"
-          name: "v${{ steps.meta.outputs.version }}"
-          prerelease: ${{ steps.meta.outputs.prerelease }}
-          make_latest: ${{ steps.meta.outputs.make_latest }}
-          body_path: dist/release_notes.md
-          files: |
-            dist/TwitchStreamQueuePC-Setup-*.exe
-            dist/TwitchStreamQueuePC-Setup-*.exe.sha256
-            dist/TwitchStreamQueuePC-Setup.exe
+          tag_name: "v${{ needs.meta.outputs.version }}"
+          name: "v${{ needs.meta.outputs.version }}"
+          prerelease: ${{ needs.meta.outputs.prerelease }}
+          make_latest: ${{ needs.meta.outputs.make_latest }}
+          body_path: release_notes.md
+          files: release-assets/*
