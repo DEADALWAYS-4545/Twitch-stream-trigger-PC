@@ -254,6 +254,8 @@ pub struct PersistedData {
     pub dismissed_source_ids: Vec<String>,
     #[serde(default)]
     pub stream_events: Vec<StreamEvent>,
+    #[serde(default)]
+    pub monitoring: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

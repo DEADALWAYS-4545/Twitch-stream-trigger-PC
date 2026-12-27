@@ -47,6 +47,7 @@ async fn set_monitoring(
             st.last_poll_epoch_secs = 0; // trigger immediate poll
         }
     }
+    mgr.persist().await;
     if enabled {
         mgr.refresh_live_statuses(&app).await;
     } else {

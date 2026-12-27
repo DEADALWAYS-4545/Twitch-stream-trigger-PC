@@ -97,6 +97,7 @@
       activeToasts = activeToasts.filter((t) => t.id !== id);
       renderOverlaysOnly();
     }, 4000);
+    renderOverlaysOnly();
   }
 
   function safeInvoke(cmd, args) {
@@ -116,12 +117,15 @@
 
     const showLogin = snap.loginOpen && activeTab === "login" && hasSlot;
     const showViewer = snap.viewerOpen && activeTab === "player" && hasSlot;
+    // Child WebView2 is a native HWND above HTML z-index, so shrink its right edge
+    // when the Notification Center is open on the Player tab so notifications stay visible.
+    const notifGutter = notifOpen && activeTab === "player" ? 336 : 0;
 
     safeInvoke("set_webview_bounds", {
       label: "twitch-login",
       x: showLogin ? rect.left : 0,
       y: showLogin ? rect.top : 0,
-      width: showLogin ? rect.width : 0,
+      width: showLogin ? Math.max(100, rect.width - notifGutter) : 0,
       height: showLogin ? rect.height : 0,
       visible: showLogin,
     });
@@ -129,7 +133,7 @@
       label: "twitch-viewer",
       x: showViewer ? rect.left : 0,
       y: showViewer ? rect.top : 0,
-      width: showViewer ? rect.width : 0,
+      width: showViewer ? Math.max(100, rect.width - notifGutter) : 0,
       height: showViewer ? rect.height : 0,
       visible: showViewer,
     });
@@ -160,7 +164,7 @@
       </div>
     `;
 
-    const toastsHtml = activeToasts.length === 0 ? "" : `
+    const toastsHtml = activeToasts.length === 0 || activeTab === "player" ? "" : `
       <div class="toast-stack" id="toast-stack">
         ${activeToasts.map((t) => `
           <div class="toast-pop" data-dismiss-toast="${t.id}">${esc(t.msg)}</div>
@@ -772,7 +776,6 @@
         </div>
       </header>
       ${mainHtml}
-      <div id="overlay-layer">${renderOverlaysHtml()}</div>
     `;
 
     if (isEmbeddedView) {
@@ -832,6 +835,7 @@
     if (action === "toggle-notifs") {
       notifOpen = !notifOpen;
       if (notifOpen) unreadNotifs = 0;
+      renderOverlaysOnly();
       preserveAndRender();
       return;
     }

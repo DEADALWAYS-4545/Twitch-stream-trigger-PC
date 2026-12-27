@@ -71,7 +71,7 @@ impl InnerState {
             active: None,
             elapsed_sec: 0,
             timer_running: false,
-            monitoring: false,
+            monitoring: p.monitoring,
             device_code: None,
             device_poll_gen: 0,
             status_msg: String::new(),
@@ -97,6 +97,7 @@ impl InnerState {
                 .filter(|e| e.at >= cutoff)
                 .cloned()
                 .collect(),
+            monitoring: self.monitoring,
         }
     }
 
@@ -776,17 +777,45 @@ h2{margin:0 0 8px}p{color:#9a9aa8;font-size:14px;margin:0}</style></head>
         });
     }
 
-    pub async fn refresh_live_statuses(&self, app: &AppHandle) {
-        let (client_id, access_token, enabled_ids) = {
-            let mut st = self.inner.lock().await;
-            let Some(access_token) = st.tokens.as_ref().map(|t| t.access_token.clone()) else {
-                st.status_msg = "Connect Twitch first.".into();
-                return;
-            };
-            let client_id = st.settings.twitch_client_id.trim().to_string();
-            if client_id.is_empty() {
-                return;
+    pub async fn ensure_fresh_token(&self) -> Option<(String, String)> {
+        let (client_id, current) = {
+            let st = self.inner.lock().await;
+            (
+                st.settings.twitch_client_id.trim().to_string(),
+                st.tokens.clone()?,
+            )
+        };
+        if client_id.is_empty() {
+            return None;
+        }
+        if current.expires_at_epoch_seconds.saturating_sub(now_epoch_secs()) < 600
+            && !current.refresh_token.is_empty()
+        {
+            if let Some(rotated) =
+                refresh_tokens(&self.http, &client_id, &current.refresh_token).await
+            {
+                let access = rotated.access_token.clone();
+                {
+                    let mut st = self.inner.lock().await;
+                    st.tokens = Some(rotated);
+                }
+                self.persist().await;
+                return Some((client_id, access));
             }
+        }
+        Some((client_id, current.access_token))
+    }
+
+    pub async fn refresh_live_statuses(&self, app: &AppHandle) {
+        let Some((client_id, access_token)) = self.ensure_fresh_token().await else {
+            let mut st = self.inner.lock().await;
+            st.status_msg = "Connect Twitch first.".into();
+            drop(st);
+            self.emit_state(app).await;
+            return;
+        };
+        let enabled_ids = {
+            let mut st = self.inner.lock().await;
             let ids: Vec<String> = st
                 .channels
                 .iter()
@@ -794,7 +823,7 @@ h2{margin:0 0 8px}p{color:#9a9aa8;font-size:14px;margin:0}</style></head>
                 .map(|c| c.broadcaster_id.clone())
                 .collect();
             st.last_poll_epoch_secs = now_epoch_secs();
-            (client_id, access_token, ids)
+            ids
         };
         if enabled_ids.is_empty() {
             self.emit_state(app).await;
@@ -1199,6 +1228,8 @@ h2{margin:0 0 8px}p{color:#9a9aa8;font-size:14px;margin:0}</style></head>
         tauri::async_runtime::spawn(async move {
             self.validate_saved_tokens(&app).await;
             let mut tick_count: u64 = 0;
+            let mut last_viewer_open = app.get_webview(VIEWER_WINDOW_LABEL).is_some();
+            let mut last_login_open = app.get_webview(LOGIN_WINDOW_LABEL).is_some();
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 tick_count += 1;
@@ -1226,10 +1257,13 @@ h2{margin:0 0 8px}p{color:#9a9aa8;font-size:14px;margin:0}</style></head>
                     self.emit_state(&app).await;
                 }
 
-                // 2) Live channel monitoring poll
+                // 2) Live channel monitoring poll (runs consistently even in system tray)
                 let should_poll = {
                     let st = self.inner.lock().await;
-                    if st.monitoring && st.tokens.is_some() && !st.settings.twitch_client_id.trim().is_empty() {
+                    if st.monitoring
+                        && st.tokens.is_some()
+                        && !st.settings.twitch_client_id.trim().is_empty()
+                    {
                         let interval = st.settings.polling_interval_seconds.max(30) as u64;
                         now_epoch_secs().saturating_sub(st.last_poll_epoch_secs) >= interval
                     } else {
@@ -1240,10 +1274,16 @@ h2{margin:0 0 8px}p{color:#9a9aa8;font-size:14px;margin:0}</style></head>
                     self.refresh_live_statuses(&app).await;
                 }
 
-                // 3) Auto-start queue / viewer RAM sync every 3 seconds
+                // 3) Auto-start queue + only emit when embedded webview state changes
                 if tick_count % 3 == 0 {
                     self.maybe_auto_start(&app).await;
-                    self.emit_state(&app).await;
+                    let viewer_open = app.get_webview(VIEWER_WINDOW_LABEL).is_some();
+                    let login_open = app.get_webview(LOGIN_WINDOW_LABEL).is_some();
+                    if viewer_open != last_viewer_open || login_open != last_login_open {
+                        last_viewer_open = viewer_open;
+                        last_login_open = login_open;
+                        self.emit_state(&app).await;
+                    }
                 }
             }
         });
