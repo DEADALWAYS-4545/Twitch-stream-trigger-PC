@@ -28,7 +28,7 @@ $archInstall64 = if ($isArm) { "arm64" } else { "x64compatible" }
 if (-not $SkipBuild) {
     Write-Host "Building release binary v$Version ($Arch)..." -ForegroundColor Cyan
     $vcvars = "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
-    if (Test-Path $vcvars -and -not $isArm) {
+    if ((Test-Path $vcvars) -and (-not $isArm)) {
         cmd /c "call `"$vcvars`" >nul && set CARGO_TARGET_DIR=src-tauri\target&& cargo build --release --offline"
     } else {
         $env:CARGO_TARGET_DIR = "src-tauri\target"
