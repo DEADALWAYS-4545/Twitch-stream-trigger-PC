@@ -832,22 +832,7 @@
       mainHtml = `<main class="content" id="main-scroll">${body}</main>`;
     }
 
-    const globalAuthHtml = snap.account
-      ? `
-        <span class="badge green">@${esc(snap.account.login)}</span>
-        <button class="btn ghost sm" data-action="disconnect">Sign out</button>
-      `
-      : snap.loginOpen || snap.deviceCode
-      ? `
-        <span class="badge warn">${snap.deviceCode ? esc(snap.deviceCode.userCode) : "Signing in…"}</span>
-        <button class="btn secondary sm" data-action="cancel-login">Cancel</button>
-      `
-      : `
-        <button class="btn sm" data-action="global-login">Sign in</button>
-      `;
-
     const notifBellHtml = `
-      <button class="notif-btn" data-action="minimize-bg" title="Minimize to taskbar (auto-opens when a stream starts)">—</button>
       <button class="notif-btn" data-action="toggle-notifs" title="Notifications">
         🔔
         ${unreadNotifs > 0 ? `<span class="notif-dot">${unreadNotifs > 9 ? "9+" : unreadNotifs}</span>` : ""}
@@ -855,17 +840,18 @@
     `;
 
     const liveCount = snap.channels.filter((c) => c.liveStatus === "Live").length;
-    const pageTitles = {
-      home: "Home",
-      live: `Currently Live (${liveCount})`,
-      vods: `VODs (${snap.vods.length})`,
-      channels: "Channels",
-      last24h: "Last 24 Hours",
-      history: "Playback History",
-      settings: "Settings",
-      player: "Player",
-      login: "Sign In",
+    const pageMeta = {
+      home: { title: "Home", sub: `${snap.liveQueue.length} live queued · ${snap.vodQueue.length} VODs queued` },
+      live: { title: "Currently Live", sub: `${liveCount} monitored channel(s) live right now` },
+      vods: { title: "Latest VODs", sub: `${snap.vods.length} fetched VOD(s)` },
+      channels: { title: "Channels", sub: `${snap.channels.filter((c) => c.enabled).length} active · ${snap.channels.filter((c) => !c.enabled).length} disabled` },
+      last24h: { title: "Last 24 Hours", sub: `${(snap.streamEvents || []).length} stream event(s) recorded` },
+      history: { title: "Playback History", sub: `${snap.history.length} past session(s)` },
+      settings: { title: "Settings", sub: `Twitch Stream Queue v${snap.appVersion}` },
+      player: { title: "Player", sub: snap.active ? `${snap.active.broadcasterName} (${snap.active.kind})` : "Embedded Twitch player" },
+      login: { title: "Sign In", sub: "Connect your Twitch account" },
     };
+    const meta = pageMeta[activeTab] || pageMeta.home;
 
     const navItem = (id, ico, label, countHtml = "") => `
       <button class="side-tab ${activeTab === id ? "active" : ""}" data-tab="${id}" title="${esc(label)}">
@@ -875,12 +861,50 @@
       </button>
     `;
 
+    const sideAccountHtml = snap.account
+      ? `
+        <div class="side-account">
+          <div class="side-account-row">
+            <div class="side-account-user">
+              <span class="ok-dot"></span>
+              <span class="ellipsis">@${esc(snap.account.login)}</span>
+            </div>
+            <span class="muted">Twitch</span>
+          </div>
+          <button class="btn secondary xs full" data-action="disconnect">Sign out</button>
+        </div>
+      `
+      : snap.loginOpen || snap.deviceCode
+      ? `
+        <div class="side-account">
+          <div class="side-account-row">
+            <span class="badge warn">${snap.deviceCode ? esc(snap.deviceCode.userCode) : "Signing in…"}</span>
+          </div>
+          <button class="btn secondary xs full" data-action="cancel-login">Cancel</button>
+        </div>
+      `
+      : `
+        <div class="side-account">
+          <div class="side-account-row">
+            <div class="side-account-user">
+              <span class="off-dot"></span>
+              <span class="muted">Not connected</span>
+            </div>
+          </div>
+          <button class="btn xs full" data-action="global-login">Sign in</button>
+        </div>
+      `;
+
     root.innerHTML = `
       <aside class="sidebar ${sidebarCollapsed ? "collapsed" : ""}">
         <div class="sidebar-head">
-          <button class="icon-btn" data-action="toggle-sidebar" title="${sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}">☰</button>
-          <span class="sidebar-brand">Stream Queue</span>
+          <div class="brand-row">
+            <span class="brand-logo">▶</span>
+            <span class="sidebar-brand">Stream Queue</span>
+          </div>
+          <button class="icon-btn" data-action="toggle-sidebar" title="${sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}">◧</button>
         </div>
+        <div class="nav-section-label">Workspace</div>
         <nav class="side-nav">
           ${navItem("home", "🏠", "Home")}
           ${navItem("live", "🔴", "Live", liveCount > 0 ? `<span class="tab-count">${liveCount}</span>` : "")}
@@ -890,14 +914,20 @@
           ${navItem("channels", "📺", "Channels")}
           ${navItem("last24h", "🕒", "Last 24h")}
           ${navItem("history", "📜", "History")}
-          ${navItem("settings", "⚙", "Settings")}
         </nav>
+        <div class="sidebar-footer">
+          ${sideAccountHtml}
+          <div class="side-divider"></div>
+          ${navItem("settings", "⚙", "Settings")}
+        </div>
       </aside>
       <div class="main-shell">
         <header class="topbar">
-          <span class="page-title">${esc(pageTitles[activeTab] || "Home")}</span>
+          <div class="page-head">
+            <span class="page-title">${esc(meta.title)}</span>
+            <span class="page-sub">${esc(meta.sub)}</span>
+          </div>
           <div class="global-auth">
-            ${globalAuthHtml}
             ${notifBellHtml}
           </div>
         </header>
