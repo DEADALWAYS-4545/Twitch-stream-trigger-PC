@@ -1087,16 +1087,21 @@ h2{margin:0 0 8px}p{color:#9a9aa8;font-size:14px;margin:0}</style></head>
     }
 
     pub async fn check_updates(&self, app: &AppHandle) {
-        let (repo, beta) = {
+        let (repo, token, beta) = {
             let st = self.inner.lock().await;
             let r = if st.settings.github_repo.trim().is_empty() {
                 DEFAULT_GITHUB_REPO.to_string()
             } else {
                 st.settings.github_repo.clone()
             };
-            (r, st.settings.beta_channel)
+            (r, st.settings.github_token.clone(), st.settings.beta_channel)
         };
-        match check_github_release(&repo, APP_VERSION, beta).await {
+        let token_opt = if token.trim().is_empty() {
+            None
+        } else {
+            Some(token.as_str())
+        };
+        match check_github_release(&repo, APP_VERSION, beta, token_opt).await {
             Ok(info) => {
                 let mut st = self.inner.lock().await;
                 st.status_msg = match &info {
@@ -1121,7 +1126,7 @@ h2{margin:0 0 8px}p{color:#9a9aa8;font-size:14px;margin:0}</style></head>
     }
 
     pub async fn apply_update(&self, app: &AppHandle) {
-        let info = {
+        let (info, token) = {
             let mut st = self.inner.lock().await;
             let Some(u) = st.update_info.clone() else {
                 st.status_msg = "No update ready. Click Check first.".into();
@@ -1130,15 +1135,21 @@ h2{margin:0 0 8px}p{color:#9a9aa8;font-size:14px;margin:0}</style></head>
                 return;
             };
             st.status_msg = format!("Downloading & verifying v{}…", u.version);
-            u
+            (u, st.settings.github_token.clone())
         };
         self.emit_state(app).await;
 
+        let token_opt = if token.trim().is_empty() {
+            None
+        } else {
+            Some(token.as_str())
+        };
         match download_and_launch_update(
             &info.download_url,
             &info.asset_name,
             info.expected_sha256.as_deref(),
             APP_VERSION,
+            token_opt,
         )
         .await
         {

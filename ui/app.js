@@ -13,6 +13,7 @@
   let clientIdDraft = "";
   let redirectUriDraft = "http://localhost:17563/callback";
   let githubRepoDraft = "DEADALWAYS-4545/Twitch-stream-trigger-PC";
+  let githubTokenDraft = "";
 
   // Button loading/delay state
   let checkingLive = false;
@@ -631,37 +632,46 @@
         </div>
       </details>
 
+      <div class="card col">
+        <div class="row between">
+          <h3>Updates</h3>
+          <span class="badge">v${esc(s.appVersion)} · ${s.settings.betaChannel ? "Beta" : "Stable"}</span>
+        </div>
+        <div class="row">
+          <input id="settings-repo" class="grow" type="text" placeholder="owner/repo" value="${esc(githubRepoDraft)}" />
+          <label class="check muted">
+            <input type="checkbox" id="opt-beta" ${s.settings.betaChannel ? "checked" : ""} />
+            Beta channel
+          </label>
+          ${checkingUpdates
+            ? `<button class="btn secondary sm loading" disabled><span class="spinner"></span> Checking…</button>`
+            : `<button class="btn sm" data-action="check-updates">Check Updates</button>`}
+        </div>
+        <details id="adv-private-repo" class="inline">
+          <summary>Private repo? Optional GitHub Token</summary>
+          <div class="col mt8">
+            <input id="settings-token" type="text" placeholder="Read-only GitHub token (only needed if repo is Private)" value="${esc(githubTokenDraft)}" />
+            <span class="muted">Works without a token when the repo is Public. Add a read-only token (Contents: Read) to keep it Private.</span>
+          </div>
+        </details>
+        <div class="row">
+          <span class="muted">Direct installer:</span>
+          <button class="btn ghost sm" data-action="open-url" data-url="https://github.com/DEADALWAYS-4545/Twitch-stream-trigger-PC/releases/latest/download/TwitchStreamQueuePC-Setup.exe">
+            Download Setup from GitHub
+          </button>
+          <button class="btn ghost sm" data-action="open-url" data-url="https://github.com/DEADALWAYS-4545/Twitch-stream-trigger-PC">
+            View Repo
+          </button>
+        </div>
+        ${renderUpdateCard(s.updateInfo)}
+      </div>
+
       <details id="adv-updates">
-        <summary>Updates & Data</summary>
-        <div class="col mt12">
-          <div class="row">
-            <input id="settings-repo" class="grow" type="text" placeholder="owner/repo" value="${esc(githubRepoDraft)}" />
-            <label class="check muted">
-              <input type="checkbox" id="opt-beta" ${s.settings.betaChannel ? "checked" : ""} />
-              Beta
-            </label>
-            ${checkingUpdates
-              ? `<button class="btn secondary sm loading" disabled><span class="spinner"></span> Checking…</button>`
-              : `<button class="btn secondary sm" data-action="check-updates">Check Updates</button>`}
-          </div>
-          <div class="row">
-            <span class="muted">Repo:</span>
-            <button class="btn ghost sm" data-action="open-url" data-url="https://github.com/DEADALWAYS-4545/Twitch-stream-trigger-PC">
-              github.com/DEADALWAYS-4545/Twitch-stream-trigger-PC
-            </button>
-          </div>
-          <div class="row">
-            <span class="muted">Direct installer:</span>
-            <button class="btn ghost sm" data-action="open-url" data-url="https://github.com/DEADALWAYS-4545/Twitch-stream-trigger-PC/releases/latest/download/TwitchStreamQueuePC-Setup.exe">
-              Download Setup from GitHub
-            </button>
-          </div>
-          ${renderUpdateCard(s.updateInfo)}
-          <div class="row mt8">
-            <button class="btn secondary sm" data-action="clear-dismissed">Clear Skipped (${(s.dismissedSourceIds || []).length})</button>
-            <button class="btn secondary sm" data-action="disconnect">Sign out</button>
-            <button class="btn danger sm" data-action="clear-all">Reset All Data</button>
-          </div>
+        <summary>Account & Local Data</summary>
+        <div class="row mt12">
+          <button class="btn secondary sm" data-action="clear-dismissed">Clear Skipped (${(s.dismissedSourceIds || []).length})</button>
+          <button class="btn secondary sm" data-action="disconnect">Sign out</button>
+          <button class="btn danger sm" data-action="clear-all">Reset All Data</button>
         </div>
       </details>
     `;
@@ -955,6 +965,9 @@
     } else if (id === "settings-repo") {
       githubRepoDraft = ev.target.value;
       saveSettingsPatch({ githubRepo: githubRepoDraft });
+    } else if (id === "settings-token") {
+      githubTokenDraft = ev.target.value;
+      saveSettingsPatch({ githubToken: githubTokenDraft });
     }
   });
 
@@ -996,6 +1009,9 @@
     }
     if (first || document.activeElement?.id !== "settings-repo") {
       githubRepoDraft = next.settings.githubRepo || "";
+    }
+    if (first || document.activeElement?.id !== "settings-token") {
+      githubTokenDraft = next.settings.githubToken || "";
     }
     preserveAndRender();
   }

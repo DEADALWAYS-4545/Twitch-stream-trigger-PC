@@ -175,6 +175,8 @@ pub struct AppSettings {
     #[serde(default = "default_github_repo")]
     pub github_repo: String,
     #[serde(default)]
+    pub github_token: String,
+    #[serde(default)]
     pub beta_channel: bool,
 }
 
@@ -208,6 +210,7 @@ impl Default for AppSettings {
             destroy_viewer_when_idle: true,
             close_to_tray: true,
             github_repo: default_github_repo(),
+            github_token: String::new(),
             beta_channel: false,
         }
     }

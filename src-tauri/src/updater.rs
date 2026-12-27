@@ -170,12 +170,25 @@ fn clean_release_notes(body: Option<&str>) -> String {
         .to_string()
 }
 
+fn normalize_repo(raw: &str) -> String {
+    let s = raw
+        .trim()
+        .trim_start_matches("https://github.com/")
+        .trim_start_matches("http://github.com/")
+        .trim_end_matches('/');
+    let s = s.strip_suffix("/releases/latest").unwrap_or(s);
+    let s = s.strip_suffix("/releases").unwrap_or(s);
+    let s = s.strip_suffix(".git").unwrap_or(s);
+    s.trim_end_matches('/').to_string()
+}
+
 pub async fn check_github_release(
     repo: &str,
     current_version: &str,
     beta_channel: bool,
+    token: Option<&str>,
 ) -> Result<Option<UpdateInfo>, String> {
-    let clean = repo.trim().trim_start_matches("https://github.com/").trim_end_matches('/');
+    let clean = normalize_repo(repo);
     if clean.split('/').count() != 2 || clean.is_empty() {
         return Err("Enter GitHub repository as owner/repo.".into());
     }
@@ -189,16 +202,40 @@ pub async fn check_github_release(
     };
 
     let client = reqwest::Client::new();
-    let resp = client
+    let mut req = client
         .get(&url)
         .header("Accept", "application/json")
-        .header("User-Agent", format!("TwitchStreamQueuePC/{current_version}"))
-        .send()
-        .await
-        .map_err(|e| format!("Network error: {e}"))?;
+        .header("User-Agent", format!("TwitchStreamQueuePC/{current_version}"));
+    let auth_token = token.map(str::trim).filter(|t| !t.is_empty());
+    if let Some(t) = auth_token {
+        req = req.header("Authorization", format!("Bearer {t}"));
+    }
+    let resp = req.send().await.map_err(|e| format!("Network error: {e}"))?;
 
+    let status = resp.status().as_u16();
+    if status == 404 {
+        if !beta_channel {
+            let repo_url = format!("https://api.github.com/repos/{clean}");
+            let mut repo_req = client
+                .get(&repo_url)
+                .header("Accept", "application/json")
+                .header("User-Agent", format!("TwitchStreamQueuePC/{current_version}"));
+            if let Some(t) = auth_token {
+                repo_req = repo_req.header("Authorization", format!("Bearer {t}"));
+            }
+            if let Ok(r) = repo_req.send().await {
+                if r.status().is_success() {
+                    return Ok(None);
+                }
+            }
+        }
+        return Err(
+            "GitHub returned HTTP 404 — repository is private or has no accessible release. Make the repo Public or add a GitHub Token in Settings → Updates & Data."
+                .into(),
+        );
+    }
     if !resp.status().is_success() {
-        return Err(format!("GitHub returned HTTP {}", resp.status().as_u16()));
+        return Err(format!("GitHub returned HTTP {status}"));
     }
 
     let releases: Vec<GitHubRelease> = if beta_channel {
@@ -249,6 +286,7 @@ pub async fn download_and_launch_update(
     asset_name: &str,
     expected_sha256: Option<&str>,
     current_version: &str,
+    token: Option<&str>,
 ) -> Result<(), String> {
     if !download_url.starts_with("https://") {
         return Err("Refusing non-HTTPS update URL.".into());
@@ -256,9 +294,13 @@ pub async fn download_and_launch_update(
     log_update("DOWNLOAD", &format!("Downloading {download_url}"));
 
     let client = reqwest::Client::new();
-    let resp = client
+    let mut req = client
         .get(download_url)
-        .header("User-Agent", format!("TwitchStreamQueuePC/{current_version}"))
+        .header("User-Agent", format!("TwitchStreamQueuePC/{current_version}"));
+    if let Some(t) = token.map(str::trim).filter(|t| !t.is_empty()) {
+        req = req.header("Authorization", format!("Bearer {t}"));
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| {

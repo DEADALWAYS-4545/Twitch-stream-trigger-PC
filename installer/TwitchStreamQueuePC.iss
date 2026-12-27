@@ -13,6 +13,7 @@
 
 [Setup]
 AppId={{8F4C2A91-6D3B-4E7A-9B1C-5E2A7F8D3C40}
+AppMutex=TwitchStreamQueuePC_SingleInstance_Mutex
 AppName=Twitch Stream Queue PC
 AppVersion={#AppVersion}
 AppVerName=Twitch Stream Queue PC v{#AppVersion}
