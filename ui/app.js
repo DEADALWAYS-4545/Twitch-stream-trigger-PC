@@ -3,6 +3,7 @@
   const { listen } = window.__TAURI__.event;
 
   let activeTab = "home";
+  let sidebarCollapsed = false;
   let historyFilter = "all";
   let eventFilter = "all";
   let snap = null;
@@ -377,34 +378,17 @@
     `;
 
     const dismissedSet = new Set(s.dismissedSourceIds || []);
-    const latestVodCard = s.vods.length === 0 ? "" : `
-      <div class="card">
-        <h3>Latest VODs (${s.vods.length})</h3>
-        <div class="list">
-          ${s.vods.map((v) => `
-            <div class="list-item">
-              <div class="col gap2">
-                <div class="row">
-                  <span class="list-title ellipsis">${esc(v.title)}</span>
-                  ${dismissedSet.has(v.id) ? `<span class="badge warn">Skipped</span>` : ""}
-                </div>
-                <span class="muted">${esc(v.broadcasterName)} · ${esc(v.duration)}</span>
-              </div>
-              <div class="row nowrap">
-                <button class="btn sm" data-action="watch-vod" data-id="${esc(v.id)}">Watch</button>
-                <button class="btn secondary sm" data-action="queue-vod" data-id="${esc(v.id)}">+ Watch List</button>
-              </div>
-            </div>
-          `).join("")}
-        </div>
-      </div>
-    `;
-
     const vodWatchList = `
       <div class="card">
-        <div class="row between">
+        <div class="section-head">
           <h3>VOD Watch List (${s.vodQueue.length})</h3>
-          <button class="btn ghost sm" data-tab="channels">Find VODs</button>
+          <div class="row nowrap">
+            <label class="check muted" title="Automatically play queued VODs when no channels are live">
+              <input type="checkbox" id="toggle-auto-vod" ${s.settings.autoPlayCatchUpVods ? "checked" : ""} />
+              Auto-watch
+            </label>
+            <button class="btn ghost xs" data-tab="channels">Find VODs</button>
+          </div>
         </div>
         ${s.vodQueue.length === 0
           ? `<div class="empty">No VODs in your watch list. Open Channels → VODs to add some.</div>`
@@ -430,7 +414,39 @@
       </div>
     `;
 
-    return `${updateBanner}${nowPlaying}<div class="home-grid">${upNext}${vodWatchList}</div><div class="mt12">${latestVodCard}</div>`;
+    return `${updateBanner}${nowPlaying}<div class="home-grid">${upNext}${vodWatchList}</div>`;
+  }
+
+  function renderVods(s) {
+    const dismissedSet = new Set(s.dismissedSourceIds || []);
+    return `
+      <div class="card">
+        <div class="section-head">
+          <h3>Latest VODs (${s.vods.length})</h3>
+          <button class="btn secondary sm" data-tab="channels">Find VODs in Channels</button>
+        </div>
+        ${s.vods.length === 0
+          ? `<div class="empty">No VODs fetched yet. Click "VODs" on any channel in the Channels tab.</div>`
+          : `<div class="grid-2">
+              ${s.vods.map((v) => `
+                <div class="ch-card">
+                  <div class="ch-info">
+                    <div class="ch-name">
+                      <span class="ellipsis" title="${esc(v.title)}">${esc(v.title)}</span>
+                      ${dismissedSet.has(v.id) ? `<span class="badge warn">Skipped</span>` : ""}
+                    </div>
+                    <div class="ch-sub">${esc(v.broadcasterName)} · ${esc(v.duration)}</div>
+                  </div>
+                  <div class="ch-actions">
+                    <button class="btn xs" data-action="watch-vod" data-id="${esc(v.id)}">Watch</button>
+                    <button class="btn secondary xs" data-action="queue-vod" data-id="${esc(v.id)}">+ List</button>
+                    <button class="btn ghost xs" data-action="remove-fetched-vod" data-id="${esc(v.id)}" title="Remove">✕</button>
+                  </div>
+                </div>
+              `).join("")}
+            </div>`}
+      </div>
+    `;
   }
 
   function renderLive(s) {
@@ -598,19 +614,20 @@
         </div>
         ${filteredEvents.length === 0
           ? `<div class="empty mt12">No streams started or ended in the last 24 hours. Click "Collect Missed VODs" to scan channels while the app was off.</div>`
-          : `<div class="list mt12">
+          : `<div class="grid-2 mt12">
               ${filteredEvents.map((e) => `
-                <div class="list-item">
-                  <div class="col gap2">
-                    <div class="row">
-                      <span class="list-title">${esc(e.broadcasterName)}</span>
+                <div class="ch-card ${e.eventType === "Started" ? "is-live" : ""}">
+                  <div class="ch-info">
+                    <div class="ch-name">
+                      <span class="${e.eventType === "Started" ? "live-dot" : "off-dot"}"></span>
+                      <span class="ellipsis">${esc(e.broadcasterName)}</span>
                       <span class="badge ${e.eventType === "Started" ? "live" : "info"}">${esc(e.eventType)}</span>
                       <span class="muted" title="${esc(fmtDateTime(e.at))}">${fmtRelative(e.at)}</span>
                     </div>
-                    <span class="muted ellipsis">${esc(e.title)}</span>
+                    <div class="ch-sub" title="${esc(e.title)}">${esc(e.title)}</div>
                   </div>
-                  <div class="row nowrap">
-                    <button class="btn sm" data-action="queue-event" data-id="${esc(e.id)}">+ Queue</button>
+                  <div class="ch-actions">
+                    <button class="btn xs" data-action="queue-event" data-id="${esc(e.id)}">+ Queue</button>
                   </div>
                 </div>
               `).join("")}
@@ -807,6 +824,7 @@
       let body = "";
       if (activeTab === "home") body = renderHome(snap);
       else if (activeTab === "live") body = renderLive(snap);
+      else if (activeTab === "vods") body = renderVods(snap);
       else if (activeTab === "channels") body = renderChannels(snap);
       else if (activeTab === "last24h") body = renderLast24h(snap);
       else if (activeTab === "history") body = renderHistory(snap);
@@ -837,28 +855,54 @@
     `;
 
     const liveCount = snap.channels.filter((c) => c.liveStatus === "Live").length;
+    const pageTitles = {
+      home: "Home",
+      live: `Currently Live (${liveCount})`,
+      vods: `VODs (${snap.vods.length})`,
+      channels: "Channels",
+      last24h: "Last 24 Hours",
+      history: "Playback History",
+      settings: "Settings",
+      player: "Player",
+      login: "Sign In",
+    };
+
+    const navItem = (id, ico, label, countHtml = "") => `
+      <button class="side-tab ${activeTab === id ? "active" : ""}" data-tab="${id}" title="${esc(label)}">
+        <span class="nav-ico">${ico}</span>
+        <span class="nav-label">${esc(label)}</span>
+        ${countHtml}
+      </button>
+    `;
+
     root.innerHTML = `
-      <header class="topbar">
-        <div class="brand">
-          <span class="dot"></span>
-          Twitch Stream Queue
+      <aside class="sidebar ${sidebarCollapsed ? "collapsed" : ""}">
+        <div class="sidebar-head">
+          <button class="icon-btn" data-action="toggle-sidebar" title="${sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}">☰</button>
+          <span class="sidebar-brand">Stream Queue</span>
         </div>
-        <nav class="tabs">
-          <button class="tab ${activeTab === "home" ? "active" : ""}" data-tab="home">Home</button>
-          <button class="tab ${activeTab === "live" ? "active" : ""}" data-tab="live">Live ${liveCount > 0 ? `<span class="tab-count">${liveCount}</span>` : ""}</button>
-          ${snap.viewerOpen ? `<button class="tab ${activeTab === "player" ? "active" : ""}" data-tab="player">Player</button>` : ""}
-          ${snap.loginOpen ? `<button class="tab ${activeTab === "login" ? "active" : ""}" data-tab="login">Sign In</button>` : ""}
-          <button class="tab ${activeTab === "channels" ? "active" : ""}" data-tab="channels">Channels</button>
-          <button class="tab ${activeTab === "last24h" ? "active" : ""}" data-tab="last24h">24h</button>
-          <button class="tab ${activeTab === "history" ? "active" : ""}" data-tab="history">History</button>
-          <button class="tab ${activeTab === "settings" ? "active" : ""}" data-tab="settings">Settings</button>
+        <nav class="side-nav">
+          ${navItem("home", "🏠", "Home")}
+          ${navItem("live", "🔴", "Live", liveCount > 0 ? `<span class="tab-count">${liveCount}</span>` : "")}
+          ${navItem("vods", "🎞", "VODs", snap.vods.length > 0 ? `<span class="badge">${snap.vods.length}</span>` : "")}
+          ${snap.viewerOpen ? navItem("player", "▶", "Player") : ""}
+          ${snap.loginOpen ? navItem("login", "🔑", "Sign In") : ""}
+          ${navItem("channels", "📺", "Channels")}
+          ${navItem("last24h", "🕒", "Last 24h")}
+          ${navItem("history", "📜", "History")}
+          ${navItem("settings", "⚙", "Settings")}
         </nav>
-        <div class="global-auth">
-          ${globalAuthHtml}
-          ${notifBellHtml}
-        </div>
-      </header>
-      ${mainHtml}
+      </aside>
+      <div class="main-shell">
+        <header class="topbar">
+          <span class="page-title">${esc(pageTitles[activeTab] || "Home")}</span>
+          <div class="global-auth">
+            ${globalAuthHtml}
+            ${notifBellHtml}
+          </div>
+        </header>
+        ${mainHtml}
+      </div>
     `;
 
     if (isEmbeddedView) {
@@ -916,6 +960,12 @@
     if (!btn || !snap) return;
     const action = btn.dataset.action;
 
+    if (action === "toggle-sidebar") {
+      sidebarCollapsed = !sidebarCollapsed;
+      preserveAndRender();
+      setTimeout(syncEmbeddedWebviews, 200);
+      return;
+    }
     if (action === "minimize-bg") {
       safeInvoke("minimize_to_background");
       return;
@@ -926,6 +976,10 @@
     }
     if (action === "remove-vod") {
       safeInvoke("remove_vod_item", { id: btn.dataset.id });
+      return;
+    }
+    if (action === "remove-fetched-vod") {
+      safeInvoke("remove_fetched_vod", { vodId: btn.dataset.id });
       return;
     }
     if (action === "queue-all-24h") {
@@ -1093,6 +1147,7 @@
   document.addEventListener("change", (ev) => {
     const id = ev.target.id;
     if (id === "toggle-monitoring") safeInvoke("set_monitoring", { enabled: ev.target.checked });
+    else if (id === "toggle-auto-vod") saveSettingsPatch({ autoPlayCatchUpVods: ev.target.checked });
     else if (id === "opt-auto-start") saveSettingsPatch({ autoStartQueue: ev.target.checked });
     else if (id === "opt-auto-vod") saveSettingsPatch({ autoPlayCatchUpVods: ev.target.checked });
     else if (id === "opt-destroy-idle") saveSettingsPatch({ destroyViewerWhenIdle: ev.target.checked });

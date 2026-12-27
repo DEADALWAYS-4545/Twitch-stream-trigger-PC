@@ -46,6 +46,7 @@ pub struct InnerState {
     pub update_info: Option<UpdateInfoDto>,
     pub seen_broadcast_ids: HashSet<String>,
     pub last_poll_epoch_secs: u64,
+    pub last_status_notice_epoch_secs: u64,
 }
 
 impl InnerState {
@@ -78,6 +79,7 @@ impl InnerState {
             update_info: None,
             seen_broadcast_ids: seen,
             last_poll_epoch_secs: 0,
+            last_status_notice_epoch_secs: 0,
         }
     }
 
@@ -177,6 +179,27 @@ impl InnerState {
     pub fn prune_stream_events_24h(&mut self, now_ms: u64) {
         let cutoff = now_ms.saturating_sub(TWENTY_FOUR_HOURS_MS);
         self.stream_events.retain(|e| e.at >= cutoff);
+        // For each streamer, keep only the newest (last) and oldest (first) event — drop middle ones
+        let mut by_broadcaster: std::collections::HashMap<String, Vec<StreamEvent>> =
+            std::collections::HashMap::new();
+        for ev in self.stream_events.drain(..) {
+            by_broadcaster
+                .entry(ev.broadcaster_id.clone())
+                .or_default()
+                .push(ev);
+        }
+        for (_, mut list) in by_broadcaster {
+            list.sort_by(|a, b| b.at.cmp(&a.at)); // newest first
+            if list.len() > 2 {
+                let first_newest = list.first().cloned().unwrap();
+                let last_oldest = list.last().cloned().unwrap();
+                self.stream_events.push(first_newest);
+                self.stream_events.push(last_oldest);
+            } else {
+                self.stream_events.extend(list);
+            }
+        }
+        self.stream_events.sort_by(|a, b| b.at.cmp(&a.at));
         self.stream_events.truncate(500);
     }
 
@@ -912,11 +935,15 @@ h2{margin:0 0 8px}p{color:#9a9aa8;font-size:14px;margin:0}</style></head>
                     &st.active,
                     Some(a) if a.kind == StreamKind::Live && !live_map.contains_key(&a.broadcaster_id)
                 );
-                st.status_msg = format!(
-                    "Checked {} channel(s) — {} live.",
-                    enabled_ids.len(),
-                    live_map.len()
-                );
+                let now_s = now_epoch_secs();
+                if now_s.saturating_sub(st.last_status_notice_epoch_secs) >= 300 {
+                    st.last_status_notice_epoch_secs = now_s;
+                    st.status_msg = format!(
+                        "Checked {} channel(s) — {} live.",
+                        enabled_ids.len(),
+                        live_map.len()
+                    );
+                }
                 ended
             }
             Err(e) => {
@@ -1077,7 +1104,7 @@ h2{margin:0 0 8px}p{color:#9a9aa8;font-size:14px;margin:0}</style></head>
                         st.vods.insert(0, v);
                     }
                     st.status_msg = format!(
-                        "Added {fetched_count} VOD(s) for {} to Home.",
+                        "Added {fetched_count} VOD(s) for {} to VODs tab.",
                         ch.display_name
                     );
                 }

@@ -506,6 +506,20 @@ async fn collect_missed_vods_24h(
 }
 
 #[tauri::command]
+async fn remove_fetched_vod(
+    app: AppHandle,
+    mgr: State<'_, AppManager>,
+    vod_id: String,
+) -> Result<(), String> {
+    {
+        let mut st = mgr.inner.lock().await;
+        st.vods.retain(|v| v.id != vod_id);
+    }
+    mgr.emit_state(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
 async fn remove_vod_item(
     app: AppHandle,
     mgr: State<'_, AppManager>,
@@ -749,6 +763,7 @@ pub fn run() {
             queue_stream_event,
             queue_all_last_24h,
             collect_missed_vods_24h,
+            remove_fetched_vod,
             remove_vod_item,
             queue_vod,
             save_bookmark,
