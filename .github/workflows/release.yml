@@ -181,14 +181,18 @@ jobs:
         with:
           tool: tauri-cli
       - name: Build Linux bundles (.deb & .AppImage)
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/src-tauri/target
         working-directory: src-tauri
         run: cargo tauri build --bundles deb,appimage
       - name: Collect Linux artifacts
         shell: bash
         run: |
           mkdir -p dist-linux
-          cp src-tauri/target/release/bundle/deb/*.deb dist-linux/ 2>/dev/null || true
-          cp src-tauri/target/release/bundle/appimage/*.AppImage dist-linux/ 2>/dev/null || true
+          cp src-tauri/target/release/bundle/deb/*.deb dist-linux/ 2>/dev/null || cp target/release/bundle/deb/*.deb dist-linux/ 2>/dev/null || true
+          cp src-tauri/target/release/bundle/appimage/*.AppImage dist-linux/ 2>/dev/null || cp target/release/bundle/appimage/*.AppImage dist-linux/ 2>/dev/null || true
+          ls -lh dist-linux/
+          test -n "$(ls -A dist-linux/)"
       - uses: actions/upload-artifact@v4
         with:
           name: linux-x64

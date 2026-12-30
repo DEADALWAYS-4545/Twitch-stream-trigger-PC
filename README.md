@@ -1,8 +1,8 @@
-# Twitch Stream Queue PC `v2.1.0` (Pure Rust + WebView2)
+# Twitch Stream Queue PC `v2.1.1` (Pure Rust + WebView2)
 
 A lightweight **100% Rust + WebView2 (Tauri 2)** desktop app with **zero Node.js, npm, React, TypeScript, or bundler required**. It monitors your Twitch channels, plays live streams and VODs inside the main window, and **completely destroys the player WebView when idle (0 MB viewer RAM)**.
 
-## What's New in v2.1.0
+## What's New in v2.1.1
 
 - **Architecture-aware auto-updater:** Automatically selects the matching **Windows x64** or **ARM64** installer and verifies its matching SHA-256 digest.
 - **Exact in-app version stamping:** CI stamps the real release version into `Cargo.toml` and `tauri.conf.json` before compiling, and properly marks Beta releases as pre-releases.
@@ -26,6 +26,10 @@ A lightweight **100% Rust + WebView2 (Tauri 2)** desktop app with **zero Node.js
 - **Persistent Skip / Stop:** Skipping or stopping a stream remembers it across app restarts — it only plays again if you manually click **Watch**.
 - **VOD Watch List & Last 24 Hours Log:** Queue and skip individual VODs, track stream **Started / Ended** events over the last 24 hours, and filter playback history (**Completed**, **Skipped**, **Stopped**, **Stream Ended**).
 - **Right-Corner Notification Center:** Non-intrusive toast popups + bell menu with no layout jumping.
+
+## Twitch Login Setup
+
+See [docs/TWITCH_LOGIN.md](docs/TWITCH_LOGIN.md) for the step-by-step guide to creating a Twitch Public Client ID, configuring the redirect URL, and choosing between **Stay Signed In (Device Code)** and **Browser Redirect (~4h)**.
 
 ## Auto-Update System
 

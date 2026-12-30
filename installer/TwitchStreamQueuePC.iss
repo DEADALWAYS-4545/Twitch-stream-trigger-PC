@@ -1,8 +1,8 @@
 #ifndef AppVersion
-  #define AppVersion "2.1.0"
+  #define AppVersion "2.1.1"
 #endif
 #ifndef AppVersionNumeric
-  #define AppVersionNumeric "2.1.0.0"
+  #define AppVersionNumeric "2.1.1.0"
 #endif
 #ifndef SourceExe
   #define SourceExe "..\src-tauri\target\release\twitch-stream-queue-pc.exe"
